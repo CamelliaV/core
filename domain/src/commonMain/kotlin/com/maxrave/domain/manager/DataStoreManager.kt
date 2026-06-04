@@ -168,6 +168,14 @@ interface DataStoreManager {
 
     suspend fun setTranslucentBottomBar(translucent: Boolean)
 
+    val desktopUiScale: Flow<Float>
+
+    suspend fun setDesktopUiScale(scale: Float)
+
+    val desktopFontFamily: Flow<String>
+
+    suspend fun setDesktopFontFamily(fontFamily: String)
+
     val usingProxy: Flow<String>
 
     suspend fun setUsingProxy(usingProxy: Boolean)

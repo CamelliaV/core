@@ -56,40 +56,50 @@ class DefaultVlcDiscoverer : NativeDiscoveryStrategy {
         /**
          * Find bundled VLC native libraries path.
          * Search order:
-         * 1. compose.application.resources.dir (packaged app)
-         * 2. vlc.bundled.path system property (dev mode, set by Gradle)
+         * 1. vlc.bundled.path system property (dev mode or local wrapper)
+         * 2. compose.application.resources.dir and its packaged app siblings
          * 3. Relative vlc-natives/<os> fallback
          */
         fun findBundledVlcPath(): String? {
-            // 1. Packaged app: compose.application.resources.dir
-            val resourcesDir = System.getProperty("compose.application.resources.dir")
-            if (resourcesDir != null) {
-                val found = findVlcInDirectory(File(resourcesDir))
-                if (found != null) return found
-            }
-
-            // 2. Dev mode: vlc.bundled.path set by Gradle run task
-            val bundledPath = System.getProperty("vlc.bundled.path")
-            if (bundledPath != null) {
-                val dir = File(bundledPath)
-                if (dir.exists() && hasVlcLib(dir)) {
-                    Logger.i(TAG, "Found VLC via vlc.bundled.path: $bundledPath")
+            // 1. Explicit path set by Gradle run tasks or a local launcher.
+            System.getProperty("vlc.bundled.path")?.let { bundledPath ->
+                existingVlcDir(File(bundledPath))?.let { dir ->
+                    Logger.i(TAG, "Found VLC via vlc.bundled.path: ${dir.absolutePath}")
                     return dir.absolutePath
                 }
             }
 
-            // 3. Fallback: relative to working directory
-            val osName = System.getProperty("os.name", "").lowercase()
-            val subDir = when {
-                osName.contains("win") -> "windows"
-                osName.contains("mac") -> "macos"
-                else -> "linux"
+            // 2. Packaged app: jpackage points resources at lib/app/resources,
+            // while the bundled VLC payload is usually a sibling at lib/app/vlc.
+            System.getProperty("compose.application.resources.dir")?.let { resourcesPath ->
+                val resourcesDir = File(resourcesPath)
+                listOfNotNull(
+                    resourcesDir,
+                    resourcesDir.resolve("vlc"),
+                    resourcesDir.parentFile?.resolve("vlc"),
+                ).distinctBy { it.absolutePath }.forEach { dir ->
+                    findVlcInDirectory(dir)?.let { return it }
+                }
             }
-            val fallbackDir = File("vlc-natives/$subDir")
-            if (fallbackDir.exists() && hasVlcLib(fallbackDir)) return fallbackDir.absolutePath
+
+            // 3. Fallback: relative to working directory.
+            val osName = System.getProperty("os.name", "").lowercase()
+            val subDirs = when {
+                osName.contains("win") -> listOf("windows", "windows-x64", "windows-arm64")
+                osName.contains("mac") -> listOf("macos", "macos-x64", "macos-arm64")
+                else -> listOf("linux", "linux-x64", "linux-aarch64")
+            }
+            subDirs.forEach { subDir ->
+                existingVlcDir(File("vlc-natives/$subDir"))?.let { return it.absolutePath }
+            }
 
             return null
         }
+
+        private fun existingVlcDir(dir: File): File? =
+            dir
+                .takeIf { it.exists() && it.isDirectory && hasVlcLib(it) }
+                ?.absoluteFile
 
         private fun findVlcInDirectory(dir: File): String? {
             if (!dir.exists() || !dir.isDirectory) return null

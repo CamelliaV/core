@@ -84,9 +84,9 @@ class VlcPlayerAdapter(
     private val mediaPlayerFactory: MediaPlayerFactory
 
     init {
-        System
-            .getProperty("compose.application.resources.dir")
-            ?.let { System.setProperty("jna.library.path", it) }
+        DefaultVlcDiscoverer.findBundledVlcPath()?.let { bundledVlcPath ->
+            System.setProperty("jna.library.path", bundledVlcPath)
+        }
         // Use custom NativeDiscoveryStrategy to find bundled VLC libraries
         // DefaultVlcDiscoverer handles Windows/Linux, MacOsVlcDiscoverer handles macOS
         val discovery =

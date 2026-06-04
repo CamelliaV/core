@@ -12,6 +12,8 @@ import com.maxrave.common.SUPPORTED_LANGUAGE
 import com.maxrave.common.SponsorBlockType
 import com.maxrave.domain.data.model.network.ProxyConfiguration
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.manager.DesktopFontFamily
+import com.maxrave.domain.manager.DesktopUiScale
 import com.maxrave.domain.manager.DataStoreManager.Values.AI_PROVIDER_GEMINI
 import com.maxrave.domain.manager.DataStoreManager.Values.FALSE
 import com.maxrave.domain.manager.DataStoreManager.Values.GITHUB
@@ -651,6 +653,32 @@ internal class DataStoreManagerImpl(
                 settingsDataStore.edit { settings ->
                     settings[TRANSLUCENT_BOTTOM_BAR] = FALSE
                 }
+            }
+        }
+    }
+
+    override val desktopUiScale: Flow<Float> =
+        settingsDataStore.data.map { preferences ->
+            DesktopUiScale.normalize(preferences[DESKTOP_UI_SCALE] ?: DesktopUiScale.DEFAULT)
+        }
+
+    override suspend fun setDesktopUiScale(scale: Float) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[DESKTOP_UI_SCALE] = DesktopUiScale.normalize(scale)
+            }
+        }
+    }
+
+    override val desktopFontFamily: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            DesktopFontFamily.normalize(preferences[DESKTOP_FONT_FAMILY])
+        }
+
+    override suspend fun setDesktopFontFamily(fontFamily: String) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[DESKTOP_FONT_FAMILY] = DesktopFontFamily.normalize(fontFamily)
             }
         }
     }
@@ -1413,6 +1441,8 @@ internal class DataStoreManagerImpl(
         val HOME_LIMIT = intPreferencesKey("home_limit")
         val CHART_KEY = stringPreferencesKey("chart_key")
         val TRANSLUCENT_BOTTOM_BAR = stringPreferencesKey("translucent_bottom_bar")
+        val DESKTOP_UI_SCALE = floatPreferencesKey("desktop_ui_scale")
+        val DESKTOP_FONT_FAMILY = stringPreferencesKey("desktop_font_family")
         val USING_PROXY = stringPreferencesKey("using_proxy")
         val PROXY_TYPE = stringPreferencesKey("proxy_type")
         val PROXY_HOST = stringPreferencesKey("proxy_host")

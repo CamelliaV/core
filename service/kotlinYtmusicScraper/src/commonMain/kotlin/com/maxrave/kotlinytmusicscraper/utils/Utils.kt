@@ -15,10 +15,15 @@ fun parseCookieString(cookie: String): Map<String, String> =
     cookie
         .split("; ")
         .filter { it.isNotEmpty() }
-        .associate {
-            val (key, value) = it.split("=")
-            key to value
+        .mapNotNull {
+            val separatorIndex = it.indexOf('=')
+            if (separatorIndex <= 0) {
+                null
+            } else {
+                it.substring(0, separatorIndex) to it.substring(separatorIndex + 1)
+            }
         }
+        .toMap()
 
 fun String.parseTime(): Int? {
     try {

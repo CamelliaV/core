@@ -21,6 +21,8 @@ import com.maxrave.domain.data.model.searchResult.songs.Artist
 import com.maxrave.domain.data.model.searchResult.songs.SongsResult
 import com.maxrave.domain.data.model.searchResult.songs.Thumbnail
 import com.maxrave.domain.data.model.searchResult.videos.VideosResult
+import com.maxrave.domain.extension.normalizedYouTubeFallbackAvailability
+import com.maxrave.domain.extension.normalizedYouTubeFallbackVideoType
 import kotlin.jvm.JvmName
 
 fun SearchHistory.toQuery(): String = this.query
@@ -91,6 +93,22 @@ fun SongsResult.toTrack(): Track =
     )
 
 fun Track.toSongEntity(): SongEntity {
+    val thumbnailUrl =
+        this.thumbnails?.last()?.url?.let {
+            if (it.contains("w120")) {
+                Regex("([wh])120").replace(it, "$1544")
+            } else if (it.contains("sddefault")) {
+                it.replace("sddefault", "maxresdefault")
+            } else {
+                it
+            }
+        }
+    val normalizedVideoType =
+        normalizedYouTubeFallbackVideoType(
+            isAvailable = this.isAvailable,
+            videoType = this.videoType,
+            thumbnailUrl = thumbnailUrl,
+        )
     return SongEntity(
         videoId = this.videoId,
         albumId = this.album?.id,
@@ -99,21 +117,17 @@ fun Track.toSongEntity(): SongEntity {
         artistName = this.artists?.toListName(),
         duration = this.duration ?: "",
         durationSeconds = this.durationSeconds ?: 0,
-        isAvailable = this.isAvailable,
+        isAvailable =
+            normalizedYouTubeFallbackAvailability(
+                isAvailable = this.isAvailable,
+                videoType = this.videoType,
+                thumbnailUrl = thumbnailUrl,
+            ),
         isExplicit = this.isExplicit,
         likeStatus = this.likeStatus ?: "",
-        thumbnails =
-            this.thumbnails?.last()?.url?.let {
-                if (it.contains("w120")) {
-                    return@let Regex("([wh])120").replace(it, "$1544")
-                } else if (it.contains("sddefault")) {
-                    return@let it.replace("sddefault", "maxresdefault")
-                } else {
-                    return@let it
-                }
-            },
+        thumbnails = thumbnailUrl,
         title = this.title,
-        videoType = this.videoType ?: "",
+        videoType = normalizedVideoType,
         category = this.category,
         resultType = this.resultType,
         liked = false,
@@ -130,19 +144,31 @@ fun SongEntity.toTrack(): Track {
             listArtist.add(Artist(this.artistId?.get(i) ?: "", artistName[i]))
         }
     }
-    val isSong = (this.thumbnails?.contains("w544") == true && this.thumbnails?.contains("h544") == true)
+    val thumbnail = this.thumbnails.orEmpty()
+    val isSong = thumbnail.contains("w544") && thumbnail.contains("h544")
+    val normalizedVideoType =
+        normalizedYouTubeFallbackVideoType(
+            isAvailable = this.isAvailable,
+            videoType = this.videoType,
+            thumbnailUrl = this.thumbnails,
+        )
     return Track(
         album = this.albumId?.let { this.albumName?.let { it1 -> Album(it, it1) } },
         artists = listArtist,
         duration = this.duration,
         durationSeconds = this.durationSeconds,
-        isAvailable = this.isAvailable,
+        isAvailable =
+            normalizedYouTubeFallbackAvailability(
+                isAvailable = this.isAvailable,
+                videoType = this.videoType,
+                thumbnailUrl = this.thumbnails,
+        ),
         isExplicit = this.isExplicit,
         likeStatus = this.likeStatus,
-        thumbnails = if (isSong) listOf(Thumbnail(544, this.thumbnails ?: "", 544)) else listOf(Thumbnail(720, this.thumbnails ?: "", 1080)),
+        thumbnails = if (isSong) listOf(Thumbnail(544, thumbnail, 544)) else listOf(Thumbnail(720, thumbnail, 1080)),
         title = this.title,
         videoId = this.videoId,
-        videoType = this.videoType,
+        videoType = normalizedVideoType,
         category = this.category,
         feedbackTokens = null,
         resultType = null,

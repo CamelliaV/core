@@ -41,6 +41,92 @@ fun GenericMediaItem.isSong(): Boolean = this.metadata.description?.contains(MER
 
 fun GenericMediaItem.isVideo(): Boolean = this.metadata.description?.contains(MERGING_DATA_TYPE.VIDEO) == true
 
+fun GenericMediaItem.isYouTubeFallbackVideo(): Boolean =
+    this.metadata.description?.contains(MERGING_DATA_TYPE.YOUTUBE_FALLBACK_VIDEO) == true
+
+fun isYouTubeFallbackVideoType(videoType: String?): Boolean =
+    videoType == MERGING_DATA_TYPE.YOUTUBE_FALLBACK_VIDEO
+
+fun isLegacyYouTubeFallbackVideoEntry(
+    isAvailable: Boolean,
+    videoType: String?,
+    thumbnailUrl: String?,
+): Boolean =
+    videoType.equals(MERGING_DATA_TYPE.VIDEO, ignoreCase = true) &&
+        thumbnailUrl?.contains("ytimg.com/vi/") == true
+
+fun normalizedYouTubeFallbackVideoType(
+    isAvailable: Boolean,
+    videoType: String?,
+    thumbnailUrl: String?,
+): String =
+    if (
+        isYouTubeFallbackVideoType(videoType) ||
+        isLegacyYouTubeFallbackVideoEntry(isAvailable, videoType, thumbnailUrl)
+    ) {
+        MERGING_DATA_TYPE.YOUTUBE_FALLBACK_VIDEO
+    } else {
+        videoType ?: ""
+    }
+
+fun normalizedYouTubeFallbackAvailability(
+    isAvailable: Boolean,
+    videoType: String?,
+    thumbnailUrl: String?,
+): Boolean =
+    if (
+        isYouTubeFallbackVideoType(videoType) ||
+        isLegacyYouTubeFallbackVideoEntry(isAvailable, videoType, thumbnailUrl)
+    ) {
+        true
+    } else {
+        isAvailable
+    }
+
+fun SongEntity.normalizedYouTubeFallbackSongEntity(): SongEntity {
+    val normalizedVideoType =
+        normalizedYouTubeFallbackVideoType(
+            isAvailable = isAvailable,
+            videoType = videoType,
+            thumbnailUrl = thumbnails,
+        )
+    val normalizedIsAvailable =
+        normalizedYouTubeFallbackAvailability(
+            isAvailable = isAvailable,
+            videoType = videoType,
+            thumbnailUrl = thumbnails,
+        )
+    return if (normalizedVideoType == videoType && normalizedIsAvailable == isAvailable) {
+        this
+    } else {
+        copy(
+            isAvailable = normalizedIsAvailable,
+            videoType = normalizedVideoType,
+        )
+    }
+}
+
+fun GenericMediaItem.shouldShowPlaybackVideo(
+    watchVideoInsteadOfPlayingAudio: Boolean,
+    playYouTubeFallbackVideo: Boolean,
+): Boolean =
+    when {
+        isYouTubeFallbackVideo() -> playYouTubeFallbackVideo
+        isVideo() -> watchVideoInsteadOfPlayingAudio
+        else -> false
+    }
+
+fun playbackMediaDescription(
+    isSong: Boolean,
+    videoType: String?,
+): String =
+    when {
+        videoType == MERGING_DATA_TYPE.YOUTUBE_FALLBACK_VIDEO ->
+            "${MERGING_DATA_TYPE.SONG}|${MERGING_DATA_TYPE.YOUTUBE_FALLBACK_VIDEO}"
+        isSong -> MERGING_DATA_TYPE.SONG
+        else -> MERGING_DATA_TYPE.VIDEO
+    }
+
 fun GenericMediaItem.toSongEntity(): SongEntity =
     SongEntity(
         videoId = this.mediaId,
@@ -55,7 +141,7 @@ fun GenericMediaItem.toSongEntity(): SongEntity =
         likeStatus = "INDIFFERENT",
         thumbnails = this.metadata.artworkUri.toString(),
         title = this.metadata.title.toString(),
-        videoType = "",
+        videoType = if (this.isYouTubeFallbackVideo()) MERGING_DATA_TYPE.YOUTUBE_FALLBACK_VIDEO else "",
         category = "",
         resultType = "",
         liked = false,
@@ -65,6 +151,12 @@ fun GenericMediaItem.toSongEntity(): SongEntity =
 
 fun SongEntity.toGenericMediaItem(): GenericMediaItem {
     val isSong = (this.thumbnails?.contains("w544") == true && this.thumbnails.contains("h544"))
+    val normalizedVideoType =
+        normalizedYouTubeFallbackVideoType(
+            isAvailable = this.isAvailable,
+            videoType = this.videoType,
+            thumbnailUrl = this.thumbnails,
+        )
     return GenericMediaItem(
         mediaId = this.videoId,
         uri = this.videoId,
@@ -74,7 +166,8 @@ fun SongEntity.toGenericMediaItem(): GenericMediaItem {
                 artist = this.artistName?.connectArtists(),
                 albumTitle = this.albumName,
                 artworkUri = this.thumbnails,
-                description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
+                description =
+                    playbackMediaDescription(isSong, normalizedVideoType),
             ),
         customCacheKey = this.videoId,
     )
@@ -104,7 +197,8 @@ fun Track.toGenericMediaItem(): GenericMediaItem {
                 artist = artistName,
                 albumTitle = this.album?.name,
                 artworkUri = thumbUrl,
-                description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
+                description =
+                    playbackMediaDescription(isSong, this.videoType),
             ),
         customCacheKey = this.videoId,
     )

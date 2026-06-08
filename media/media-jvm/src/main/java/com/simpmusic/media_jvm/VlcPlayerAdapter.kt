@@ -6,6 +6,8 @@ import com.maxrave.domain.data.player.GenericPlaybackParameters
 import com.maxrave.domain.data.player.PlayerConstants
 import com.maxrave.domain.data.player.PlayerError
 import com.maxrave.domain.extension.isVideo
+import com.maxrave.domain.extension.isYouTubeFallbackVideo
+import com.maxrave.domain.extension.shouldShowPlaybackVideo
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.mediaservice.player.MediaPlayerListener
@@ -39,7 +41,6 @@ import uk.co.caprica.vlcj.player.embedded.videosurface.callback.BufferFormatCall
 import uk.co.caprica.vlcj.player.embedded.videosurface.callback.RenderCallback
 import uk.co.caprica.vlcj.player.embedded.videosurface.callback.format.RV32BufferFormat
 import java.awt.Color
-import java.awt.Component
 import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.RenderingHints
@@ -48,9 +49,33 @@ import java.awt.image.DataBufferInt
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.swing.JPanel
 
 private const val TAG = "VlcPlayerAdapter"
+
+private val muxedFallbackItags =
+    setOf(
+        17,
+        18,
+        22,
+        36,
+        37,
+        38,
+        43,
+        44,
+        45,
+        46,
+        59,
+        78,
+        82,
+        83,
+        84,
+        85,
+        100,
+        101,
+        102,
+    )
 
 /**
  * VLC (vlcj) implementation of MediaPlayerInterface
@@ -99,13 +124,7 @@ class VlcPlayerAdapter(
             Logger.e(TAG, "VLC native libraries not found! Please install VLC media player.")
         }
 
-        val factoryArgs =
-            mutableListOf(
-                "--no-video-title-show",
-                "--quiet",
-                "--no-metadata-network-access",
-                "--network-caching=10000",
-            )
+        val factoryArgs = buildVlcFactoryArgs()
 
         mediaPlayerFactory = MediaPlayerFactory(discovery, *factoryArgs.toTypedArray())
 
@@ -179,7 +198,7 @@ class VlcPlayerAdapter(
 
     private val precachedPlayers = ConcurrentHashMap<String, PrecachedPlayer>()
     private var precacheEnabled = true
-    private val maxPrecacheCount = 2
+    private val maxPrecacheCount = DEFAULT_MAX_PRECACHE_COUNT
     private var precacheJob: Job? = null
 
     // Crossfade system
@@ -226,10 +245,8 @@ class VlcPlayerAdapter(
         }
     }
 
-    // Retry system - mirrors Android CrossfadeExoPlayerAdapter retry logic
-    private var retryCount = 0
-    private var retryVideoId: String? = null
     private val maxRetryCount = 2
+    private val fallbackPolicy = VlcFallbackPolicy(maxRetryCount)
 
     // Playlist management
     private val playlist = mutableListOf<GenericMediaItem>()
@@ -244,16 +261,25 @@ class VlcPlayerAdapter(
 
     fun getCurrentPlayer(): VlcPlayer? = currentPlayer
 
-    // Video surface state - UI collects this to display video
-    private val _currentVideoSurface = MutableStateFlow<Component?>(null)
-    val currentVideoSurface: StateFlow<Component?> = _currentVideoSurface.asStateFlow()
+    // Video frame state - UI collects this to display video as a Compose bitmap.
+    private val _currentVideoFrame = MutableStateFlow<VlcVideoFrame?>(null)
+    val currentVideoFrame: StateFlow<VlcVideoFrame?> = _currentVideoFrame.asStateFlow()
 
-    // ========== Playback Source ==========
-    private data class PlayableSource(
-        val isVideo: Boolean,
-        val url: String,
-        val audioSlaveUrl: String? = null, // For merging: audio URL as --input-slave
-    )
+    @Volatile
+    private var framePublishingPlayer: VlcPlayer? = null
+
+    private fun setVideoFramePublisher(player: VlcPlayer?) {
+        framePublishingPlayer?.videoSurface?.onFrame = null
+        framePublishingPlayer = player
+        _currentVideoFrame.value = null
+
+        val surface = player?.videoSurface ?: return
+        surface.onFrame = { frame ->
+            if (framePublishingPlayer === player && !player.isReleased) {
+                _currentVideoFrame.value = frame
+            }
+        }
+    }
 
     // ========== Playback Control ==========
 
@@ -368,7 +394,7 @@ class VlcPlayerAdapter(
             currentPlayer?.release()
             currentPlayer = null
             currentPlayerIsVideo = false
-            _currentVideoSurface.value = null
+            setVideoFramePublisher(null)
             loadAndPlayTrackInternal(mediaItemIndex, positionMs, shouldPlay)
         }
     }
@@ -987,17 +1013,20 @@ class VlcPlayerAdapter(
         index: Int,
         startPositionMs: Long,
         shouldPlay: Boolean,
+        forceAudioOnly: Boolean = false,
     ) {
         if (index !in playlist.indices) return
 
         val mediaItem = playlist[index]
         val videoId = mediaItem.mediaId
+        val shouldForceAudioOnly = fallbackPolicy.shouldForceAudioOnly(videoId, forceAudioOnly)
 
         currentLoadJob?.cancel()
 
         currentLoadJob =
             coroutineScope.launch {
                 try {
+                    internalPlayWhenReady = shouldPlay
                     transitionToState(InternalState.PREPARING)
 
                     // Notify media item transition (fire-and-forget to avoid
@@ -1017,52 +1046,53 @@ class VlcPlayerAdapter(
                     stopPositionUpdates()
 
                     // Extract URL on IO thread (network), VLC native calls stay on VLC thread
-                    val cachedPrecache = precachedPlayers.remove(videoId)
+                    val cachedPrecache =
+                        if (shouldForceAudioOnly) {
+                            precachedPlayers.remove(videoId)?.player?.release()
+                            null
+                        } else {
+                            precachedPlayers.remove(videoId)
+                        }
                     var resolvedSource: PlayableSource? = null
                     val player =
                         if (cachedPrecache?.player != null) {
                             cachedPrecache.player
                         } else {
-                            var source = withContext(Dispatchers.IO) { extractPlayableUrl(mediaItem) }
+                            var source = withContext(Dispatchers.IO) { extractPlayableUrl(mediaItem, shouldForceAudioOnly) }
                             if (source == null || source.url.isEmpty()) {
                                 Logger.w(TAG, "First extract failed for $videoId, invalidating and retrying...")
                                 withContext(Dispatchers.IO) {
                                     streamRepository.invalidateFormat(videoId)
                                     streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$videoId")
                                 }
-                                source = withContext(Dispatchers.IO) { extractPlayableUrl(mediaItem) }
+                                source = withContext(Dispatchers.IO) { extractPlayableUrl(mediaItem, shouldForceAudioOnly) }
                             }
                             if (source == null || source.url.isEmpty()) {
                                 Logger.e(TAG, "Failed to extract playable URL for $videoId after retry")
                                 transitionToState(InternalState.ERROR)
                                 return@launch
                             }
-                            resolvedSource = source
-                            createMediaPlayerInternal(source)
+                            val playbackSource = rewriteForVlc(source)
+                            resolvedSource = playbackSource
+                            createMediaPlayerInternal(playbackSource)
                         }
 
                     // VLC native calls on VLC thread
                     cleanupCurrentPlayerInternal()
                     currentPlayer = player
                     currentPlayerIsVideo = player.videoSurface != null
-                    _currentVideoSurface.value = player.videoSurface
+                    setVideoFramePublisher(player)
                     setupPlayerEventsInternal(player)
                     player.setVolume((internalVolume * 100).toInt())
 
                     if (cachedPrecache != null) {
-                        if (shouldPlay) {
-                            player.mediaPlayer.controls().play()
-                        }
-                        Logger.d(TAG, "Playing from precache for $videoId")
+                        Logger.d(TAG, "Using prepared precache for $videoId")
                     } else {
                         val source = resolvedSource
                         if (source != null) {
                             val options = buildVlcOptions(source)
-                            if (shouldPlay) {
-                                player.mediaPlayer.media().play(source.url, *options)
-                            } else {
-                                player.mediaPlayer.media().startPaused(source.url, *options)
-                            }
+                            VlcPlaybackStarter(VlcjMediaControls(player.mediaPlayer))
+                                .start(source.url, options, shouldPlay)
                         } else {
                             Logger.e(TAG, "resolvedSource is null — should not happen")
                             transitionToState(InternalState.ERROR)
@@ -1093,19 +1123,6 @@ class VlcPlayerAdapter(
                     }
                 }
             }
-    }
-
-    private fun buildVlcOptions(source: PlayableSource): Array<String> {
-        val options = mutableListOf<String>()
-        if (source.audioSlaveUrl != null) {
-            options.add(":input-slave=${source.audioSlaveUrl}")
-        }
-        if (source.isVideo) {
-            // Extra buffering for video streams to prevent stalls near end
-            options.add(":network-caching=15000")
-            options.add(":http-reconnect")
-        }
-        return options.toTypedArray()
     }
 
     /**
@@ -1190,13 +1207,22 @@ class VlcPlayerAdapter(
                         }
                         val currentVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId
                         if (currentVideoId != null) {
-                            // Reset retry count for new track
-                            if (retryVideoId != currentVideoId) {
-                                retryVideoId = currentVideoId
-                                retryCount = 0
+                            if (currentPlayerIsVideo) {
+                                Logger.w(TAG, "Video playback failed for $currentVideoId; falling back to audio-only")
+                                fallbackPolicy.markVideoFallbackToAudio(currentVideoId)
+                                streamRepository.invalidateFormat(currentVideoId)
+                                streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$currentVideoId")
+                                precachedPlayers.remove(currentVideoId)?.player?.release()
+                                loadAndPlayTrackInternal(
+                                    localCurrentMediaItemIndex,
+                                    cachedPosition.coerceAtLeast(0L),
+                                    shouldPlay = true,
+                                    forceAudioOnly = true,
+                                )
+                                return@launch
                             }
-                            if (retryCount < maxRetryCount) {
-                                retryCount++
+                            if (fallbackPolicy.consumeRetry(currentVideoId)) {
+                                val retryCount = fallbackPolicy.currentRetryCount(currentVideoId)
                                 Logger.w(TAG, "Retrying playback (attempt $retryCount/$maxRetryCount) for $currentVideoId")
                                 try {
                                     // Invalidate cached format so fresh URL is fetched
@@ -1205,7 +1231,15 @@ class VlcPlayerAdapter(
                                     // Evict stale precache
                                     precachedPlayers.remove(currentVideoId)?.player?.release()
                                     // Reload the track
-                                    loadAndPlayTrackInternal(localCurrentMediaItemIndex, 0L, shouldPlay = true)
+                                    loadAndPlayTrackInternal(
+                                        localCurrentMediaItemIndex,
+                                        0L,
+                                        shouldPlay = true,
+                                        forceAudioOnly = fallbackPolicy.shouldForceAudioOnly(
+                                            currentVideoId,
+                                            requestedForceAudioOnly = false,
+                                        ),
+                                    )
                                     return@launch
                                 } catch (e: Exception) {
                                     if (e is CancellationException) throw e
@@ -1231,9 +1265,6 @@ class VlcPlayerAdapter(
                         if (internalState != InternalState.PLAYING) {
                             transitionToState(InternalState.PLAYING)
                             notifyEqualizerIntent(true)
-                            // Reset retry counter on successful playback
-                            retryCount = 0
-                            retryVideoId = null
                         }
                     }
                 }
@@ -1342,7 +1373,7 @@ class VlcPlayerAdapter(
         currentPlayer?.let { cleanupPlayerInternal(it) }
         currentPlayer = null
         currentPlayerIsVideo = false
-        _currentVideoSurface.value = null
+        setVideoFramePublisher(null)
     }
 
     /**
@@ -1414,9 +1445,11 @@ class VlcPlayerAdapter(
                                 Logger.e(TAG, "Failed to extract URL for crossfade")
                                 null
                             } else {
-                                createMediaPlayerInternal(nextSource).also { newPlayer ->
-                                    val options = buildVlcOptions(nextSource)
-                                    newPlayer.mediaPlayer.media().startPaused(nextSource.url, *options)
+                                val playbackSource = rewriteForVlc(nextSource)
+                                createMediaPlayerInternal(playbackSource).also { newPlayer ->
+                                    val options = buildVlcOptions(playbackSource)
+                                    VlcPlaybackStarter(VlcjMediaControls(newPlayer.mediaPlayer))
+                                        .start(playbackSource.url, options, shouldPlay = false)
                                 }
                             }
                         }
@@ -1456,7 +1489,7 @@ class VlcPlayerAdapter(
                     // Update now playing and video surface immediately
                     localCurrentMediaItemIndex = nextIndex
                     if (nextPlayer.videoSurface != null) {
-                        _currentVideoSurface.value = nextPlayer.videoSurface
+                        setVideoFramePublisher(nextPlayer)
                     }
                     notifyListeners {
                         onMediaItemTransition(
@@ -1607,7 +1640,7 @@ class VlcPlayerAdapter(
         // Promote secondary to current
         currentPlayer = nextPlayer
         currentPlayerIsVideo = nextPlayer.videoSurface != null
-        _currentVideoSurface.value = nextPlayer.videoSurface
+        setVideoFramePublisher(nextPlayer)
         secondaryPlayer = null
 
         // Now set up the full event listener on the new current player
@@ -1747,11 +1780,13 @@ class VlcPlayerAdapter(
 
                         if (source != null && source.url.isNotEmpty()) {
                             try {
-                                val player = createMediaPlayerInternal(source)
-                                val options = buildVlcOptions(source)
-                                player.mediaPlayer.media().prepare(source.url, *options)
+                                val playbackSource = rewriteForVlc(source)
+                                val player = createMediaPlayerInternal(playbackSource)
+                                val options = buildVlcOptions(playbackSource)
+                                VlcPlaybackStarter(VlcjMediaControls(player.mediaPlayer))
+                                    .start(playbackSource.url, options, shouldPlay = false)
                                 precachedPlayers[mediaItem.mediaId] =
-                                    PrecachedPlayer(player, mediaItem, source)
+                                    PrecachedPlayer(player, mediaItem, playbackSource)
                                 Logger.d(TAG, "Precached player for index $idx")
                             } catch (e: Exception) {
                                 Logger.e(TAG, "Precaching error for $idx: ${e.message}")
@@ -1893,6 +1928,14 @@ class VlcPlayerAdapter(
         // maxPrecacheCount is val, but can be changed to var if needed
     }
 
+    private suspend fun rewriteForVlc(source: PlayableSource): PlayableSource {
+        val cookieHeader = dataStoreManager.cookie.firstOrNull()?.takeIf { it.isNotBlank() }
+        return VlcGoogleVideoRangeProxy.rewrite(
+            source,
+            cookieHeader = cookieHeader,
+        )
+    }
+
     // ========== URL Extraction ==========
 
     /**
@@ -1900,12 +1943,37 @@ class VlcPlayerAdapter(
      * KEY IMPROVEMENT over GStreamer: Returns both video AND audio URLs for merging
      * via VLC's --input-slave option (equivalent to Android's MergingMediaSource).
      */
-    private suspend fun extractPlayableUrl(mediaItem: GenericMediaItem): PlayableSource? {
+    private suspend fun extractPlayableUrl(
+        mediaItem: GenericMediaItem,
+        forceAudioOnly: Boolean = false,
+    ): PlayableSource? {
         Logger.w(TAG, "Extracting playable URL for ${mediaItem.mediaId}")
-        val shouldFindVideo =
-            mediaItem.isVideo() &&
-                dataStoreManager.watchVideoInsteadOfPlayingAudio.first() == DataStoreManager.TRUE
         val videoId = mediaItem.mediaId
+        val shouldForceAudioOnly = fallbackPolicy.shouldForceAudioOnly(videoId, forceAudioOnly)
+        val watchVideoInsteadOfPlayingAudio =
+            dataStoreManager.watchVideoInsteadOfPlayingAudio.first() == DataStoreManager.TRUE
+        val playYouTubeFallbackVideo =
+            dataStoreManager.playYouTubeFallbackVideo.first() == DataStoreManager.TRUE
+        val shouldFindVideo =
+            !shouldForceAudioOnly &&
+            mediaItem.shouldShowPlaybackVideo(
+                watchVideoInsteadOfPlayingAudio = watchVideoInsteadOfPlayingAudio,
+                playYouTubeFallbackVideo = playYouTubeFallbackVideo,
+            )
+        val shouldFindFallbackVideo = mediaItem.isYouTubeFallbackVideo() && shouldFindVideo
+        Logger.d(
+            TAG,
+            "Playback source decision videoId=$videoId " +
+                "description=${mediaItem.metadata.description ?: ""} " +
+                "isVideo=${mediaItem.isVideo()} " +
+                "isYouTubeFallbackVideo=${mediaItem.isYouTubeFallbackVideo()} " +
+                "watchVideoInsteadOfPlayingAudio=$watchVideoInsteadOfPlayingAudio " +
+                "playYouTubeFallbackVideo=$playYouTubeFallbackVideo " +
+                "forceAudioOnly=$forceAudioOnly " +
+                "shouldForceAudioOnly=$shouldForceAudioOnly " +
+                "shouldFindVideo=$shouldFindVideo " +
+                "shouldFindFallbackVideo=$shouldFindFallbackVideo",
+        )
 
         // Check downloads first
         val downloadFiles =
@@ -1920,36 +1988,28 @@ class VlcPlayerAdapter(
             }
         }
 
-        // Try new format API (returns both audio and video URLs)
-        streamRepository.getNewFormat(videoId).lastOrNull()?.let { format ->
-            val audioUrl = format.audioUrl
-            val videoUrl = format.videoUrl
-
-            if (shouldFindVideo && !videoUrl.isNullOrEmpty()) {
-                val is403Video = streamRepository.is403Url(videoUrl).firstOrNull() != false
-                if (!is403Video) {
-                    // Return video URL with audio as slave for merging
-                    val audioSlave =
-                        if (!audioUrl.isNullOrEmpty()) {
-                            val is403Audio = streamRepository.is403Url(audioUrl).firstOrNull() != false
-                            if (!is403Audio) audioUrl else null
-                        } else {
-                            null
-                        }
-
-                    Logger.w("Stream", "Video from format (with audio slave: ${audioSlave != null})")
-                    return PlayableSource(
-                        isVideo = true,
-                        url = videoUrl,
-                        audioSlaveUrl = audioSlave,
+        // Try cached format API (returns both audio and video URLs).
+        // YouTube playback URLs expire independently of local connectivity; never hand
+        // an expired cached URL to VLC or it reports a misleading playback timeout.
+        streamRepository.getNewFormat(videoId).lastOrNull()?.let { cachedFormat ->
+            val format =
+                cachedFormat.takeIf {
+                    it.isUsableCachedFormatForPlayback(
+                        isVideoContent = mediaItem.isVideo() || mediaItem.isYouTubeFallbackVideo(),
                     )
-                }
-            } else if (!shouldFindVideo && !audioUrl.isNullOrEmpty()) {
-                val is403Url = streamRepository.is403Url(audioUrl).firstOrNull() != false
-                if (!is403Url) {
+            }
+            if (format == null) {
+                Logger.w(TAG, "Cached format not reusable for $videoId itag=${cachedFormat.itag} expiredAt=${cachedFormat.expiredTime}; refreshing stream URL")
+                return@let
+            }
+            val cachedSource = format.cachedPlayableSource(shouldRenderVideo = shouldFindVideo)
+            if (cachedSource != null) {
+                if (cachedSource.isVideo) {
+                    Logger.w("Stream", "Video from format (with audio slave: ${cachedSource.audioSlaveUrl != null})")
+                } else {
                     Logger.w("Stream", "Audio from format")
-                    return PlayableSource(isVideo = false, url = audioUrl)
                 }
+                return cachedSource
             }
         }
 
@@ -1963,10 +2023,28 @@ class VlcPlayerAdapter(
                         isDownloading = false,
                         isVideo = true,
                         muxed = true,
+                        playFallbackVideo = shouldFindFallbackVideo,
                     ).lastOrNull()
             if (videoUrl != null) {
                 Logger.d(TAG, "Stream Video $videoUrl")
-                return PlayableSource(isVideo = true, url = videoUrl)
+                val cachedFormat = streamRepository.getNewFormat(videoId).lastOrNull()
+                val isMuxedFallback = cachedFormat?.itag in muxedFallbackItags
+                var audioSlave =
+                    cachedFormat
+                        ?.audioUrl
+                        ?.takeUnless { it.isEmpty() || it == videoUrl || isMuxedFallback }
+                if (!isMuxedFallback && audioSlave == null) {
+                    audioSlave =
+                        streamRepository
+                            .getStream(
+                                dataStoreManager,
+                                videoId,
+                                isDownloading = false,
+                                isVideo = false,
+                            ).lastOrNull()
+                            ?.takeUnless { it.isEmpty() || it == videoUrl }
+                }
+                return PlayableSource(isVideo = true, url = videoUrl, audioSlaveUrl = audioSlave)
             }
         } else {
             val audioUrl =
@@ -1993,7 +2071,7 @@ class VlcPlayerAdapter(
  */
 class VlcPlayer(
     val mediaPlayer: MediaPlayer,
-    val videoSurface: Component? = null,
+    val videoSurface: VlcVideoSurfacePanel? = null,
 ) {
     companion object {
         private const val TAG = "VlcPlayer"
@@ -2099,6 +2177,7 @@ class VlcPlayer(
         isReleased = true
         try {
             setEventListener(null)
+            videoSurface?.onFrame = null
             // Run stop+release on a separate thread to avoid deadlock
             // if called from VLC callback thread (which can happen during transitions)
             Thread {
@@ -2126,6 +2205,14 @@ class VlcPlayer(
 class VlcVideoSurfacePanel : JPanel() {
     @Volatile
     private var videoImage: BufferedImage? = null
+
+    @Volatile
+    var onFrame: ((VlcVideoFrame) -> Unit)? = null
+
+    private val frameSequence = AtomicLong(0)
+
+    @Volatile
+    private var lastPublishedFrameMs = 0L
 
     @Volatile
     private var videoWidth = 0
@@ -2177,6 +2264,7 @@ class VlcVideoSurfacePanel : JPanel() {
                     val intBuffer = p1[0].asIntBuffer()
                     intBuffer.get(rgbArray, 0, minOf(rgbArray.size, intBuffer.remaining()))
                     repaint()
+                    publishFrame(img)
                 } catch (_: Exception) {
                     // Buffer size mismatch during format change - skip frame
                 }
@@ -2214,6 +2302,18 @@ class VlcVideoSurfacePanel : JPanel() {
             )
         videoSurfaceRef = surface
         return surface
+    }
+
+    private fun publishFrame(img: BufferedImage) {
+        val now = System.currentTimeMillis()
+        if (now - lastPublishedFrameMs < 66L) return
+        lastPublishedFrameMs = now
+
+        val snapshot = BufferedImage(img.width, img.height, BufferedImage.TYPE_INT_ARGB)
+        val source = (img.raster.dataBuffer as DataBufferInt).data
+        val target = (snapshot.raster.dataBuffer as DataBufferInt).data
+        System.arraycopy(source, 0, target, 0, minOf(source.size, target.size))
+        onFrame?.invoke(VlcVideoFrame(snapshot, frameSequence.incrementAndGet()))
     }
 
     override fun getPreferredSize(): java.awt.Dimension =

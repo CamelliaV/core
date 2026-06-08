@@ -120,6 +120,10 @@ interface DataStoreManager {
 
     suspend fun setWatchVideoInsteadOfPlayingAudio(watch: Boolean)
 
+    val playYouTubeFallbackVideo: Flow<String>
+
+    suspend fun setPlayYouTubeFallbackVideo(play: Boolean)
+
     val playerVolume: Flow<Float>
 
     suspend fun setPlayerVolume(volume: Float)

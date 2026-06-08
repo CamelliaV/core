@@ -37,6 +37,7 @@ import com.maxrave.domain.data.player.PlayerConstants
 import com.maxrave.domain.data.player.PlayerError
 import com.maxrave.domain.extension.isVideo
 import com.maxrave.domain.extension.now
+import com.maxrave.domain.extension.playbackMediaDescription
 import com.maxrave.domain.extension.toGenericMediaItem
 import com.maxrave.domain.extension.toSongEntity
 import com.maxrave.domain.manager.DataStoreManager
@@ -1491,7 +1492,7 @@ internal class MediaServiceHandlerImpl(
                                             artist = songInfo.author ?: "",
                                             albumTitle = track.album?.name,
                                             artworkUri = thumbUrl,
-                                            description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
+                                            description = playbackMediaDescription(isSong, track.videoType),
                                         ),
                                     customCacheKey = track.videoId,
                                 ),
@@ -1507,7 +1508,7 @@ internal class MediaServiceHandlerImpl(
                                             artist = "Various Artists",
                                             albumTitle = track.album?.name,
                                             artworkUri = thumbUrl,
-                                            description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
+                                            description = playbackMediaDescription(isSong, track.videoType),
                                         ),
                                     customCacheKey = track.videoId,
                                 )
@@ -1530,7 +1531,7 @@ internal class MediaServiceHandlerImpl(
                                 artist = artistName,
                                 albumTitle = track.album?.name,
                                 artworkUri = thumbUrl,
-                                description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
+                                description = playbackMediaDescription(isSong, track.videoType),
                             ),
                         customCacheKey = track.videoId,
                     ),
@@ -1615,7 +1616,7 @@ internal class MediaServiceHandlerImpl(
                                                 artist = songInfo.author ?: "",
                                                 albumTitle = track.album?.name,
                                                 artworkUri = thumbUrl,
-                                                description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
+                                                description = playbackMediaDescription(isSong, track.videoType),
                                             ),
                                         customCacheKey = track.videoId,
                                     )
@@ -1642,7 +1643,7 @@ internal class MediaServiceHandlerImpl(
                                                 artist = "Various Artists",
                                                 albumTitle = track.album?.name,
                                                 artworkUri = thumbUrl,
-                                                description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
+                                                description = playbackMediaDescription(isSong, track.videoType),
                                             ),
                                         customCacheKey = track.videoId,
                                     )
@@ -1665,7 +1666,7 @@ internal class MediaServiceHandlerImpl(
                                         artist = track.artists.toListName().connectArtists(),
                                         albumTitle = track.album?.name,
                                         artworkUri = thumbUrl,
-                                        description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
+                                        description = playbackMediaDescription(isSong, track.videoType),
                                     ),
                                 customCacheKey = track.videoId,
                             )
@@ -1703,7 +1704,7 @@ internal class MediaServiceHandlerImpl(
                                                     artist = songInfo.author ?: "",
                                                     albumTitle = track.album?.name,
                                                     artworkUri = thumbUrl,
-                                                    description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
+                                                    description = playbackMediaDescription(isSong, track.videoType),
                                                 ),
                                             customCacheKey = track.videoId,
                                         ),
@@ -1719,7 +1720,7 @@ internal class MediaServiceHandlerImpl(
                                                     artist = "Various Artists",
                                                     albumTitle = track.album?.name,
                                                     artworkUri = thumbUrl,
-                                                    description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
+                                                    description = playbackMediaDescription(isSong, track.videoType),
                                                 ),
                                             customCacheKey = track.videoId,
                                         )
@@ -1742,7 +1743,7 @@ internal class MediaServiceHandlerImpl(
                                         artist = artistName,
                                         albumTitle = track.album?.name,
                                         artworkUri = thumbUrl,
-                                        description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
+                                        description = playbackMediaDescription(isSong, track.videoType),
                                     ),
                                 customCacheKey = track.videoId,
                             ),
@@ -1852,7 +1853,7 @@ internal class MediaServiceHandlerImpl(
                                         artist = songInfo.author ?: "",
                                         albumTitle = track.album?.name,
                                         artworkUri = thumbUrl,
-                                        description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
+                                        description = playbackMediaDescription(isSong, track.videoType),
                                     ),
                                 customCacheKey = track.videoId,
                             ),
@@ -1869,7 +1870,7 @@ internal class MediaServiceHandlerImpl(
                                         artist = "Various Artists",
                                         albumTitle = track.album?.name,
                                         artworkUri = thumbUrl,
-                                        description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
+                                        description = playbackMediaDescription(isSong, track.videoType),
                                     ),
                                 customCacheKey = track.videoId,
                             )
@@ -1893,7 +1894,7 @@ internal class MediaServiceHandlerImpl(
                                 artist = artistName,
                                 albumTitle = track.album?.name,
                                 artworkUri = thumbUrl,
-                                description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
+                                description = playbackMediaDescription(isSong, track.videoType),
                             ),
                         customCacheKey = track.videoId,
                     ),

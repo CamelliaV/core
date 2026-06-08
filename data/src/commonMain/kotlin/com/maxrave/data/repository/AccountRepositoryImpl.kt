@@ -26,14 +26,35 @@ internal class AccountRepositoryImpl(
         flow {
             youTube.cookie = cookie
             delay(1000)
-            youTube
-                .getAccountListWithPageId(cookie)
-                .onSuccess {
-                    emit(it.map { account -> account.toDomainAccountInfo() })
-                }.onFailure {
-                    Logger.e(TAG, "getAccountInfo: ${it.message}", it)
-                    emit(emptyList())
-                }
+            val activeAccount =
+                youTube
+                    .accountInfo(cookie)
+                    .getOrElse {
+                        Logger.e(TAG, "getAccountInfo account menu: ${it.message}", it)
+                        null
+                    }
+
+            if (activeAccount != null) {
+                val accountList =
+                    youTube
+                        .getAccountListWithPageId(cookie)
+                        .getOrElse {
+                            Logger.w(TAG, "getAccountInfo switcher fallback: ${it.message}")
+                            listOf(activeAccount)
+                        }
+                        .ifEmpty { listOf(activeAccount) }
+
+                emit(accountList.map { account -> account.toDomainAccountInfo() })
+            } else {
+                youTube
+                    .getAccountListWithPageId(cookie)
+                    .onSuccess {
+                        emit(it.map { account -> account.toDomainAccountInfo() })
+                    }.onFailure {
+                        Logger.e(TAG, "getAccountInfo switcher: ${it.message}", it)
+                        emit(emptyList())
+                    }
+            }
         }.flowOn(Dispatchers.IO)
 
     override fun insertGoogleAccount(googleAccountEntity: GoogleAccountEntity) =

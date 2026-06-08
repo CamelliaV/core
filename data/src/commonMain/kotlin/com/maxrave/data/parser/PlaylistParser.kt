@@ -1,5 +1,6 @@
 package com.maxrave.data.parser
 
+import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.domain.data.entities.SetVideoIdEntity
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.browse.playlist.Author
@@ -256,97 +257,72 @@ internal fun parsePlaylistData(
         Logger.d("PlaylistParser", "description: $description")
         val listTrack: MutableList<Track> = arrayListOf()
         for (content in listContent) {
+            val item = content.musicResponsiveListItemRenderer ?: continue
+            val titleRun =
+                item.flexColumns
+                    .firstOrNull()
+                    ?.musicResponsiveListItemFlexColumnRenderer
+                    ?.text
+                    ?.runs
+                    ?.firstOrNull()
+            val durationText =
+                item.fixedColumns
+                    ?.firstOrNull()
+                    ?.musicResponsiveListItemFlexColumnRenderer
+                    ?.text
+                    ?.runs
+                    ?.firstOrNull()
+                    ?.text
+                    ?: ""
+            val videoId = item.findPlayableVideoId(titleRun)
             val track =
                 Track(
                     album =
-                        content.musicResponsiveListItemRenderer
-                            ?.menu
+                        item
+                            .menu
                             ?.menuRenderer
                             ?.items
-                            ?.find {
-                                it.menuNavigationItemRenderer?.icon?.iconType == "ALBUM"
+                            ?.firstOrNull {
+                                it.menuNavigationItemRenderer?.icon?.iconType == "ALBUM" &&
+                                    it.menuNavigationItemRenderer
+                                        ?.navigationEndpoint
+                                        ?.browseEndpoint
+                                        ?.browseId != null
                             }?.let {
                                 Album(
                                     id =
                                         it.menuNavigationItemRenderer
                                             ?.navigationEndpoint
                                             ?.browseEndpoint
-                                            ?.browseId ?: return null,
+                                            ?.browseId ?: "",
                                     name = "Album",
                                 )
                             },
                     artists =
-                        content.musicResponsiveListItemRenderer?.let {
-                            parseSongArtists(
-                                it,
-                                1,
-                                viewString,
-                            )
-                        }
+                        parseSongArtists(
+                            item,
+                            1,
+                            viewString,
+                        )
                             ?: listOf(),
-                    duration =
-                        content.musicResponsiveListItemRenderer
-                            ?.fixedColumns
-                            ?.get(0)
-                            ?.musicResponsiveListItemFlexColumnRenderer
-                            ?.text
-                            ?.runs
-                            ?.get(
-                                0,
-                            )?.text ?: "",
-                    durationSeconds =
-                        content.musicResponsiveListItemRenderer
-                            ?.fixedColumns
-                            ?.get(0)
-                            ?.musicResponsiveListItemFlexColumnRenderer
-                            ?.text
-                            ?.runs
-                            ?.get(
-                                0,
-                            )?.text
-                            ?.let {
-                                if (it.contains(":")) {
-                                    it.split(":")
-                                } else if (it.contains(".")) {
-                                    it.split(".")
-                                } else {
-                                    listOf(it)
-                                }
-                            }?.let { it[0].toInt() * 60 + it[1].toInt() } ?: 0,
-                    isAvailable = false,
+                    duration = durationText,
+                    durationSeconds = durationText.toPlaylistDurationSeconds(),
+                    isAvailable = true,
                     isExplicit = false,
                     likeStatus = "INDIFFERENT",
                     thumbnails =
-                        content.musicResponsiveListItemRenderer
-                            ?.thumbnail
+                        item
+                            .thumbnail
                             ?.musicThumbnailRenderer
                             ?.thumbnail
                             ?.thumbnails
                             ?.toListThumbnail()
                             ?: listOf(),
                     title =
-                        content.musicResponsiveListItemRenderer
-                            ?.flexColumns
-                            ?.firstOrNull()
-                            ?.musicResponsiveListItemFlexColumnRenderer
-                            ?.text
-                            ?.runs
-                            ?.get(
-                                0,
-                            )?.text ?: "",
-                    videoId =
-                        content.musicResponsiveListItemRenderer
-                            ?.flexColumns
-                            ?.firstOrNull()
-                            ?.musicResponsiveListItemFlexColumnRenderer
-                            ?.text
-                            ?.runs
-                            ?.get(
-                                0,
-                            )?.navigationEndpoint
-                            ?.watchEndpoint
-                            ?.videoId ?: "",
-                    videoType = "video",
+                        titleRun
+                            ?.text ?: "",
+                    videoId = videoId ?: "",
+                    videoType = MERGING_DATA_TYPE.YOUTUBE_FALLBACK_VIDEO,
                     category = null,
                     feedbackTokens = null,
                     resultType = null,
@@ -374,6 +350,38 @@ internal fun parsePlaylistData(
         )
     } else {
         return null
+    }
+}
+
+private fun com.maxrave.kotlinytmusicscraper.models.MusicResponsiveListItemRenderer.findPlayableVideoId(
+    titleRun: com.maxrave.kotlinytmusicscraper.models.Run?,
+): String? =
+    playlistItemData?.videoId
+        ?: titleRun
+            ?.navigationEndpoint
+            ?.watchEndpoint
+            ?.videoId
+        ?: navigationEndpoint
+            ?.watchEndpoint
+            ?.videoId
+        ?: overlay
+            ?.musicItemThumbnailOverlayRenderer
+            ?.content
+            ?.musicPlayButtonRenderer
+            ?.playNavigationEndpoint
+            ?.watchEndpoint
+            ?.videoId
+
+private fun String.toPlaylistDurationSeconds(): Int {
+    val parts =
+        trim()
+            .replace('.', ':')
+            .split(':')
+            .mapNotNull { it.toIntOrNull() }
+    return when (parts.size) {
+        2 -> parts[0] * 60 + parts[1]
+        3 -> parts[0] * 3600 + parts[1] * 60 + parts[2]
+        else -> 0
     }
 }
 

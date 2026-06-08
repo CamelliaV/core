@@ -10,6 +10,8 @@ import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.logger.Logger
+import com.maxrave.media3.extension.isYouTubeFallbackVideo
+import com.maxrave.media3.extension.shouldShowPlaybackVideo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -33,14 +35,26 @@ internal class MergingMediaSourceFactory(
 
     override fun createMediaSource(mediaItem: MediaItem): MediaSource {
         Logger.w("Merging Media Source", mediaItem.mediaMetadata.description.toString())
-        val getVideo = runBlocking(Dispatchers.IO) { dataStoreManager.watchVideoInsteadOfPlayingAudio.first() } == DataStoreManager.Values.TRUE
+        val getVideo =
+            runBlocking(Dispatchers.IO) {
+                mediaItem.shouldShowPlaybackVideo(
+                    watchVideoInsteadOfPlayingAudio = dataStoreManager.watchVideoInsteadOfPlayingAudio.first() == DataStoreManager.Values.TRUE,
+                    playYouTubeFallbackVideo = dataStoreManager.playYouTubeFallbackVideo.first() == DataStoreManager.Values.TRUE,
+                )
+            }
         Logger.w("Merging Media Source", getVideo.toString())
-        if (mediaItem.mediaMetadata.description == MERGING_DATA_TYPE.VIDEO && getVideo) {
+        if (getVideo) {
+            val videoCacheKey =
+                if (mediaItem.isYouTubeFallbackVideo()) {
+                    "${MERGING_DATA_TYPE.VIDEO}${MERGING_DATA_TYPE.YOUTUBE_FALLBACK_VIDEO}${mediaItem.mediaId}"
+                } else {
+                    "${MERGING_DATA_TYPE.VIDEO}${mediaItem.mediaId}"
+                }
             val videoItem =
                 mediaItem
                     .buildUpon()
-                    .setMediaId("${MERGING_DATA_TYPE.VIDEO}${mediaItem.mediaId}")
-                    .setCustomCacheKey("${MERGING_DATA_TYPE.VIDEO}${mediaItem.mediaId}")
+                    .setMediaId(videoCacheKey)
+                    .setCustomCacheKey(videoCacheKey)
                     .build()
             return MergingMediaSource(
                 defaultMediaSourceFactory.createMediaSource(videoItem),

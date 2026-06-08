@@ -13,6 +13,8 @@ import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.player.GenericCommandButton
+import com.maxrave.domain.extension.normalizedYouTubeFallbackVideoType
+import com.maxrave.domain.extension.playbackMediaDescription
 import com.maxrave.domain.mediaservice.handler.RepeatState
 import com.maxrave.domain.utils.connectArtists
 import com.maxrave.domain.utils.toListName
@@ -33,7 +35,12 @@ fun MediaItem?.toSongEntity(): SongEntity? =
             likeStatus = "INDIFFERENT",
             thumbnails = this.mediaMetadata.artworkUri.toString(),
             title = this.mediaMetadata.title.toString(),
-            videoType = "",
+            videoType =
+                if (this.mediaMetadata.description?.contains(MERGING_DATA_TYPE.YOUTUBE_FALLBACK_VIDEO) == true) {
+                    MERGING_DATA_TYPE.YOUTUBE_FALLBACK_VIDEO
+                } else {
+                    ""
+                },
             category = "",
             resultType = "",
             liked = false,
@@ -48,6 +55,12 @@ fun MediaItem?.toSongEntity(): SongEntity? =
 @UnstableApi
 fun SongEntity.toMediaItem(): MediaItem {
     val isSong = (this.thumbnails?.contains("w544") == true && this.thumbnails?.contains("h544") == true)
+    val normalizedVideoType =
+        normalizedYouTubeFallbackVideoType(
+            isAvailable = this.isAvailable,
+            videoType = this.videoType,
+            thumbnailUrl = this.thumbnails,
+        )
     return MediaItem
         .Builder()
         .setMediaId(this.videoId)
@@ -61,7 +74,7 @@ fun SongEntity.toMediaItem(): MediaItem {
                 .setArtworkUri(this.thumbnails?.toUri())
                 .setAlbumTitle(this.albumName)
                 .setDescription(
-                    if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
+                    playbackMediaDescription(isSong, normalizedVideoType),
                 ).build(),
         ).build()
 }
@@ -96,7 +109,7 @@ fun Track.toMediaItem(): MediaItem {
                 .setArtworkUri(thumbUrl.toUri())
                 .setAlbumTitle(this.album?.name)
                 .setDescription(
-                    if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
+                    playbackMediaDescription(isSong, this.videoType),
                 ).build(),
         ).build()
 }
@@ -115,6 +128,21 @@ fun MediaItem.isSong(): Boolean = this.mediaMetadata.description?.contains(MERGI
 
 @UnstableApi
 fun MediaItem.isVideo(): Boolean = this.mediaMetadata.description?.contains(MERGING_DATA_TYPE.VIDEO) == true
+
+@UnstableApi
+fun MediaItem.isYouTubeFallbackVideo(): Boolean =
+    this.mediaMetadata.description?.contains(MERGING_DATA_TYPE.YOUTUBE_FALLBACK_VIDEO) == true
+
+@UnstableApi
+fun MediaItem.shouldShowPlaybackVideo(
+    watchVideoInsteadOfPlayingAudio: Boolean,
+    playYouTubeFallbackVideo: Boolean,
+): Boolean =
+    when {
+        isYouTubeFallbackVideo() -> playYouTubeFallbackVideo
+        isVideo() -> watchVideoInsteadOfPlayingAudio
+        else -> false
+    }
 
 fun GenericCommandButton.toCommandButton(context: Context): CommandButton =
     when (this) {

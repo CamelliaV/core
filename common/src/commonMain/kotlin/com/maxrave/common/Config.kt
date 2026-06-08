@@ -534,6 +534,7 @@ const val TITLE = "TITLE"
 object MERGING_DATA_TYPE {
     const val SONG = "Song"
     const val VIDEO = "Video"
+    const val YOUTUBE_FALLBACK_VIDEO = "YouTubeFallbackVideo"
 }
 
 enum class LibraryChipType {

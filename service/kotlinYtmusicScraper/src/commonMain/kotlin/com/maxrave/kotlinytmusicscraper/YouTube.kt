@@ -213,6 +213,19 @@ class YouTube {
             .findLast { it.contains("\"") }
             ?.replace("\"", "")
 
+    private fun mergeCookieHeaders(vararg cookieHeaders: String?): String {
+        val cookies = linkedMapOf<String, String>()
+        cookieHeaders
+            .filterNot { it.isNullOrBlank() }
+            .flatMap { it!!.split(";") }
+            .map { it.trim() }
+            .filter { it.contains("=") && it.substringBefore("=").isNotBlank() }
+            .forEach { cookie ->
+                cookies[cookie.substringBefore("=")] = cookie.substringAfter("=")
+            }
+        return cookies.entries.joinToString("; ") { (name, value) -> "$name=$value" }
+    }
+
     /**
      * Remove proxy for client
      */
@@ -1117,16 +1130,15 @@ class YouTube {
         try {
             val pId = if (playlistId?.startsWith("VL") == true) playlistId.removeRange(0..1) else playlistId
             val ghostRequest = ytMusic.ghostRequest(videoId, pId)
-            val cookie =
-                "PREF=hl=en&tz=UTC; SOCS=CAI; ${
-                    ghostRequest.headers
-                        .getAll("set-cookie")
-                        ?.map {
-                            it.split(";").first()
-                        }?.filter {
-                            it.lastOrNull() != '='
-                        }?.joinToString("; ")
-                }"
+            val ghostCookie =
+                ghostRequest.headers
+                    .getAll("set-cookie")
+                    ?.map {
+                        it.split(";").first()
+                    }?.filter {
+                        it.lastOrNull() != '='
+                    }?.joinToString("; ")
+            val cookie = mergeCookieHeaders(this@YouTube.cookie, "PREF=hl=en&tz=UTC; SOCS=CAI", ghostCookie)
             var response = ""
             var data = ""
             val ksoupHtmlParser =
@@ -1169,9 +1181,9 @@ class YouTube {
                     ?: ytInitialData.responseContext.webResponseContextExtensionData
                         ?.ytConfigData
                         ?.visitorData
-            Logger.d(TAG, "Visitor Data $visitorData")
-            Logger.d(TAG, "New Cookie $cookie")
-            Logger.d(TAG, "Playback Tracking $playbackTracking")
+            Logger.d(TAG, "Visitor Data available=${visitorData != null}")
+            Logger.d(TAG, "Merged YouTube cookie available=${cookie.isNotBlank()}")
+            Logger.d(TAG, "Playback Tracking available=${playbackTracking != null}")
             return Triple(cookie, visitorData ?: this@YouTube.visitorData ?: "", playbackTracking)
         } catch (e: Exception) {
             e.printStackTrace()
@@ -1179,107 +1191,74 @@ class YouTube {
         }
     }
 
+    private suspend fun poTokenPlayer(
+        videoId: String,
+        playlistId: String?,
+        cpn: String,
+        tempRes: PlayerResponse,
+    ): PlayerResponse? =
+        runCatching {
+            val (cookie, visitorData, ghostPlaybackTracking) = getVisitorData(videoId, playlistId)
+            if (cookie.isBlank()) return@runCatching null
+
+            val challenge =
+                ytMusic
+                    .createPoTokenChallenge()
+                    .bodyAsText()
+                    .getPoToken()
+                    ?: return@runCatching null
+            val poToken =
+                ytMusic
+                    .generatePoToken(challenge)
+                    .bodyAsText()
+                    .getPoToken()
+                    ?: return@runCatching null
+            val playerResponse =
+                ytMusic
+                    .noLogInPlayer(videoId, cookie, visitorData, poToken, cpn)
+                    .body<PlayerResponse>()
+            val response =
+                playerResponse
+                    .copy(
+                        videoDetails = playerResponse.videoDetails ?: tempRes.videoDetails,
+                        playbackTracking = playerResponse.playbackTracking ?: ghostPlaybackTracking ?: tempRes.playbackTracking,
+                    )
+
+            if (response.hasPlayableStreamingUrls()) {
+                Logger.d(TAG, "YouTube poToken player found ${response.playableStreamingUrls().size} URL candidates")
+                response
+            } else {
+                Logger.d(TAG, "YouTube poToken player returned no playable URL")
+                null
+            }
+        }.onFailure {
+            Logger.w(TAG, "YouTube poToken player failed for $videoId: ${it.message}")
+        }.getOrNull()
+
     suspend fun newPipePlayer(
         videoId: String,
         tempRes: PlayerResponse,
     ): PlayerResponse? {
-        val listUrlSig = mutableListOf<String>()
-        var decodedSigResponse: PlayerResponse?
-        var sigResponse: PlayerResponse?
         Logger.d(TAG, "YouTube TempRes ${tempRes.playabilityStatus}")
-        if (tempRes.playabilityStatus.status != "OK") {
-            return null
-        } else {
-            sigResponse = tempRes
-        }
         val streamsList = ytMusic.getNewPipePlayer(videoId)
         if (streamsList.isEmpty()) return null
 
-        decodedSigResponse =
-            sigResponse.copy(
-                streamingData =
-                    sigResponse.streamingData?.copy(
-                        formats =
-                            sigResponse.streamingData.formats?.map { format ->
-                                format.copy(
-                                    url = streamsList.find { it.first == format.itag }?.second,
-                                )
-                            },
-                        adaptiveFormats =
-                            sigResponse.streamingData.adaptiveFormats.map { adaptiveFormats ->
-                                adaptiveFormats.copy(
-                                    url = streamsList.find { it.first == adaptiveFormats.itag }?.second,
-                                )
-                            },
-                        hlsManifestUrl = streamsList.firstOrNull { it.first == 96 }?.second,
-                    ),
-            )
-        decodedSigResponse =
-            decodedSigResponse.copy(
-                streamingData =
-                    decodedSigResponse.streamingData?.copy(
-                        formats =
-                            decodedSigResponse.streamingData.formats?.let { formats ->
-                                val copy = formats.toMutableList()
-                                streamsList
-                                    .filter {
-                                        isManifestUrl(it.second)
-                                    }.forEach { manifest ->
-                                        copy.add(
-                                            PlayerResponse.StreamingData.Format(
-                                                itag = manifest.first,
-                                                url = manifest.second,
-                                                mimeType = "",
-                                                bitrate = 0,
-                                                width = if (manifest.first == 96) 1920 else 1080,
-                                                height = if (manifest.first == 96) 1080 else 720,
-                                                contentLength = 0,
-                                                quality = "",
-                                                fps = 0,
-                                                qualityLabel = "",
-                                                averageBitrate = 0,
-                                                audioQuality = "",
-                                                approxDurationMs = "",
-                                                audioSampleRate = 0,
-                                                audioChannels = 0,
-                                                loudnessDb = 0.0,
-                                                lastModified = 0,
-                                                signatureCipher = "",
-                                            ),
-                                        )
-                                    }
-                                copy.filter { it.itag != 0 }
-                                copy
-                            },
-                    ),
-            )
-        listUrlSig.addAll(
-            (
-                decodedSigResponse
-                    .streamingData
-                    ?.adaptiveFormats
-                    ?.mapNotNull { it.url }
-                    ?.toMutableList() ?: mutableListOf()
-            ).apply {
-                decodedSigResponse
-                    .streamingData
-                    ?.formats
-                    ?.mapNotNull { it.url }
-                    ?.let { addAll(it) }
-            },
-        )
-        listUrlSig.forEach {
-            Logger.d(TAG, "YouTube NewPipe URL $it")
-        }
-        val randomUrl = listUrlSig.randomOrNull() ?: return null
-        if (listUrlSig.isNotEmpty() && !is403Url(randomUrl)) {
-            Logger.d(TAG, "YouTube NewPipe Found URL $randomUrl")
+        val decodedSigResponse = tempRes.withPlayableNewPipeStreams(streamsList) ?: return null
+        val probeUrls = decodedSigResponse.newPipeProbeUrls()
+        val playableUrl = probeUrls.firstOrNull()
+        if (playableUrl != null) {
+            Logger.d(TAG, "YouTube NewPipe found ${probeUrls.size} URL candidates")
             return decodedSigResponse
         } else {
             Logger.d(TAG, "YouTube NewPipe No URL Found")
             return null
         }
     }
+
+    internal suspend fun resolveNoLoginPlayerResponse(
+        newPipePlayer: suspend () -> PlayerResponse?,
+        poTokenPlayer: suspend () -> PlayerResponse?,
+    ): PlayerResponse? = newPipePlayer() ?: poTokenPlayer()
 
     fun isManifestUrl(url: String): Boolean = url.contains(".m3u8") || url.contains(".mpd") || url.contains("manifest")
 
@@ -1373,7 +1352,15 @@ class YouTube {
                         )
                     }
 
-            val response = newPipePlayer(videoId, tempRes)
+            val response =
+                if (noLogIn) {
+                    resolveNoLoginPlayerResponse(
+                        newPipePlayer = { newPipePlayer(videoId, tempRes) },
+                        poTokenPlayer = { poTokenPlayer(videoId, playlistId, cpn, tempRes) },
+                    )
+                } else {
+                    newPipePlayer(videoId, tempRes)
+                }
             if (response != null) {
                 decodedSigResponse = response
                 Logger.d(TAG, "YouTube Player found URL")
@@ -1450,9 +1437,9 @@ class YouTube {
         cpn: String,
         playlistId: String?,
     ): Result<Pair<Int, Float>> {
-        Logger.d(TAG, "playbackUrl $playbackUrl")
-        Logger.d(TAG, "atrUrl $atrUrl")
-        Logger.d(TAG, "watchtimeUrl $watchtimeUrl")
+        Logger.d(TAG, "playbackUrl available=${playbackUrl.isNotBlank()}")
+        Logger.d(TAG, "atrUrl available=${atrUrl.isNotBlank()}")
+        Logger.d(TAG, "watchtimeUrl available=${watchtimeUrl.isNotBlank()}")
         return runCatching {
             ytMusic.initPlayback(playbackUrl, cpn, null, playlistId).status.value.let { status ->
                 if (status == 204) {

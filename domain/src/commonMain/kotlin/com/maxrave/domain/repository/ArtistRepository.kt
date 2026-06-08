@@ -1,7 +1,9 @@
 package com.maxrave.domain.repository
 
 import com.maxrave.domain.data.entities.ArtistEntity
+import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.browse.artist.ArtistBrowse
+import com.maxrave.domain.data.model.browse.artist.ArtistBrowseEndpoint
 import com.maxrave.domain.utils.Resource
 import kotlinx.coroutines.flow.Flow
 import kotlinx.datetime.LocalDateTime
@@ -31,4 +33,6 @@ interface ArtistRepository {
     )
 
     fun getArtistData(channelId: String): Flow<Resource<ArtistBrowse>>
+
+    fun getArtistVideos(endpoint: ArtistBrowseEndpoint): Flow<Resource<Pair<String, List<Track>>>>
 }

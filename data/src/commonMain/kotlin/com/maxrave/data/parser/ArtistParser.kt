@@ -3,6 +3,7 @@ package com.maxrave.data.parser
 import com.maxrave.data.mapping.toYouTubeWatchEndpoint
 import com.maxrave.domain.data.model.browse.artist.Albums
 import com.maxrave.domain.data.model.browse.artist.ArtistBrowse
+import com.maxrave.domain.data.model.browse.artist.ArtistBrowseEndpoint
 import com.maxrave.domain.data.model.browse.artist.Related
 import com.maxrave.domain.data.model.browse.artist.ResultAlbum
 import com.maxrave.domain.data.model.browse.artist.ResultPlaylist
@@ -160,7 +161,15 @@ internal fun parseArtistData(data: ArtistPage): ArtistBrowse {
         thumbnails = listOf(Thumbnail(617, data.artist.thumbnail.replace("w1483", "w617"), 617)),
         views = data.view,
         video = listVideo,
-        videoList = videoSection?.moreEndpoint?.browseId,
+        videoList =
+            videoSection
+                ?.moreEndpoint
+                ?.let { endpoint ->
+                    ArtistBrowseEndpoint(
+                        browseId = endpoint.browseId,
+                        params = endpoint.params,
+                    )
+                },
         featuredOn = listFeaturedOn,
     )
 }

@@ -2,12 +2,17 @@ package com.maxrave.data.repository
 
 import com.maxrave.data.db.datasource.LocalDataSource
 import com.maxrave.data.extension.getFullDataFromDB
+import com.maxrave.data.mapping.toTrack
 import com.maxrave.data.parser.parseArtistData
 import com.maxrave.domain.data.entities.ArtistEntity
+import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.browse.artist.ArtistBrowse
+import com.maxrave.domain.data.model.browse.artist.ArtistBrowseEndpoint
 import com.maxrave.domain.repository.ArtistRepository
 import com.maxrave.domain.utils.Resource
 import com.maxrave.kotlinytmusicscraper.YouTube
+import com.maxrave.kotlinytmusicscraper.models.VideoItem
+import com.maxrave.kotlinytmusicscraper.pages.BrowseResult
 import com.maxrave.logger.Logger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -86,4 +91,28 @@ internal class ArtistRepositoryImpl(
                     }
             }
         }.flowOn(Dispatchers.IO)
+
+    override fun getArtistVideos(endpoint: ArtistBrowseEndpoint): Flow<Resource<Pair<String, List<Track>>>> =
+        flow {
+            youTube
+                .browse(endpoint.browseId, endpoint.params)
+                .onSuccess { result ->
+                    parseArtistVideoBrowseResult(result)?.let { videos ->
+                        emit(Resource.Success(videos))
+                    } ?: emit(Resource.Error("Empty response"))
+                }.onFailure { e ->
+                    Logger.d("Artist", "getArtistVideos error: ${e.message}")
+                    emit(Resource.Error(e.message.toString()))
+                }
+        }.flowOn(Dispatchers.IO)
+}
+
+internal fun parseArtistVideoBrowseResult(data: BrowseResult): Pair<String, List<Track>>? {
+    val videos =
+        data.items
+            .flatMap { it.items }
+            .mapNotNull { it as? VideoItem }
+            .map { it.toTrack() }
+    if (videos.isEmpty()) return null
+    return (data.title ?: "") to videos
 }

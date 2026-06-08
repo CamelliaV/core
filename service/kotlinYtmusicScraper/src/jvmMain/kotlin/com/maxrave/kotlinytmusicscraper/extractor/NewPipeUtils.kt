@@ -21,11 +21,18 @@ import java.net.Proxy
 class NewPipeDownloaderImpl(
     proxy: Proxy?,
 ) : Downloader() {
+    @Volatile
+    private var cookie: String? = null
+
     private val client =
         OkHttpClient
             .Builder()
             .proxy(proxy)
             .build()
+
+    fun logIn(cookie: String?) {
+        this.cookie = cookie
+    }
 
     @Throws(IOException::class, ReCaptchaException::class)
     override fun execute(request: Request): Response {
@@ -110,6 +117,7 @@ class NewPipeDownloaderImpl(
                 builder.header(headerName, headerValueList[0])
             }
         }
+        cookie?.takeIf { it.isNotBlank() }?.let { builder.header("Cookie", it) }
         return builder.build()
     }
 }

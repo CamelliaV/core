@@ -12,6 +12,7 @@ import com.maxrave.domain.data.entities.SongInfoEntity
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.download.DownloadProgress
 import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint
+import com.maxrave.domain.extension.normalizedYouTubeFallbackSongEntity
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.manager.DataStoreManager.Values.TRUE
 import com.maxrave.domain.repository.SongRepository
@@ -20,6 +21,7 @@ import com.maxrave.kotlinytmusicscraper.YouTube
 import com.maxrave.kotlinytmusicscraper.models.SongItem
 import com.maxrave.kotlinytmusicscraper.models.WatchEndpoint
 import com.maxrave.kotlinytmusicscraper.models.response.LikeStatus
+import com.maxrave.kotlinytmusicscraper.models.youtube.VideoDetails
 import com.maxrave.kotlinytmusicscraper.pages.NextPage
 import com.maxrave.kotlinytmusicscraper.parser.getPlaylistContinuation
 import com.maxrave.logger.Logger
@@ -44,7 +46,7 @@ internal class SongRepositoryImpl(
 ) : SongRepository {
     override fun getAllSongs(limit: Int): Flow<List<SongEntity>> =
         flow {
-            emit(localDataSource.getAllSongs(limit))
+            emit(localDataSource.getAllSongs(limit).map { it.normalizedYouTubeFallbackSongEntity() })
         }.flowOn(Dispatchers.IO)
 
     override suspend fun setInLibrary(
@@ -59,7 +61,7 @@ internal class SongRepositoryImpl(
             // and queue snapshots all rely on caller-defined order, so we restore it here.
             val songs = localDataSource.getSongByListVideoIdFull(listVideoId)
             val byId = songs.associateBy { it.videoId }
-            emit(listVideoId.mapNotNull { byId[it] })
+            emit(listVideoId.mapNotNull { byId[it]?.normalizedYouTubeFallbackSongEntity() })
         }.flowOn(Dispatchers.IO)
 
     override fun getDownloadedSongs(): Flow<List<SongEntity>?> =
@@ -108,10 +110,13 @@ internal class SongRepositoryImpl(
 
     override fun getSongById(id: String): Flow<SongEntity?> =
         flow {
-            emit(localDataSource.getSong(id))
+            emit(localDataSource.getSong(id)?.normalizedYouTubeFallbackSongEntity())
         }.flowOn(Dispatchers.IO)
 
-    override fun getSongAsFlow(id: String) = localDataSource.getSongAsFlow(id)
+    override fun getSongAsFlow(id: String) =
+        localDataSource
+            .getSongAsFlow(id)
+            .map { it?.normalizedYouTubeFallbackSongEntity() }
 
     override fun insertSong(songEntity: SongEntity): Flow<Long> = flow<Long> { emit(localDataSource.insertSong(songEntity)) }.flowOn(Dispatchers.IO)
 
@@ -279,7 +284,7 @@ internal class SongRepositoryImpl(
                 youTube
                     .getSongInfo(id)
                     .onSuccess { songInfo ->
-                        val song =
+                        val parsedSong =
                             SongInfoEntity(
                                 videoId = songInfo.videoId,
                                 author = songInfo.author,
@@ -292,16 +297,54 @@ internal class SongRepositoryImpl(
                                 like = songInfo.like,
                                 dislike = songInfo.dislike,
                             )
+                        val song = parsedSong.withFullMetadataFallback(id)
                         emit(song)
                         insertSongInfo(
                             song,
                         )
                     }.onFailure {
                         it.printStackTrace()
-                        emit(getSongInfoEntity(videoId).lastOrNull())
+                        val fallbackSong = getSongInfoFromFullMetadata(id)
+                        if (fallbackSong != null) {
+                            emit(fallbackSong)
+                            insertSongInfo(fallbackSong)
+                        } else {
+                            emit(getSongInfoEntity(videoId).lastOrNull())
+                        }
                     }
             }
         }.flowOn(Dispatchers.IO)
+
+    private suspend fun SongInfoEntity.withFullMetadataFallback(videoId: String): SongInfoEntity {
+        if (!author.isNullOrBlank() && !description.isNullOrBlank() && viewCount != null) {
+            return this
+        }
+        val fallback = getSongInfoFromFullMetadata(videoId) ?: return this
+        return copy(
+            author = author.takeUnless { it.isNullOrBlank() } ?: fallback.author,
+            authorId = authorId.takeUnless { it.isNullOrBlank() } ?: fallback.authorId,
+            description = description.takeUnless { it.isNullOrBlank() } ?: fallback.description,
+            viewCount = viewCount ?: fallback.viewCount,
+        )
+    }
+
+    private suspend fun getSongInfoFromFullMetadata(videoId: String): SongInfoEntity? =
+        youTube
+            .getFullMetadata(videoId)
+            .getOrNull()
+            ?.videoDetails
+            ?.toSongInfoEntity(videoId)
+
+    private fun VideoDetails.toSongInfoEntity(videoId: String): SongInfoEntity? {
+        val resolvedVideoId = this.videoId?.takeIf { it.isNotBlank() } ?: videoId
+        return SongInfoEntity(
+            videoId = resolvedVideoId,
+            author = author,
+            authorId = channelId,
+            description = shortDescription,
+            viewCount = viewCount?.toLongOrNull()?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt(),
+        )
+    }
 
     override suspend fun getLikeStatus(videoId: String): Flow<Boolean> =
         flow {

@@ -1,5 +1,6 @@
 package com.maxrave.data.mapping
 
+import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.data.parser.toListThumbnail
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.canvas.CanvasResult
@@ -64,7 +65,17 @@ internal fun VideoItem.toTrack(): Track =
         isAvailable = false,
         isExplicit = false,
         likeStatus = null,
-        thumbnails = this.thumbnails?.thumbnails?.toListThumbnail() ?: listOf(),
+        thumbnails =
+            this.thumbnails
+                ?.thumbnails
+                ?.toListThumbnail()
+                ?.takeIf { it.isNotEmpty() }
+                ?: this.thumbnail
+                    .takeIf { it.isNotBlank() }
+                    ?.let { thumbnail ->
+                        listOf(Thumbnail(height = 180, url = thumbnail, width = 320))
+                    }
+                ?: listOf(),
         title = this.title,
         videoId = this.id,
         videoType = null,
@@ -214,8 +225,8 @@ internal fun YouTubeInitialPage.toTrack(): Track {
                 ),
             ),
         duration = initialPage.videoDetails?.lengthSeconds,
-        durationSeconds = initialPage.videoDetails?.lengthSeconds?.toInt() ?: 0,
-        isAvailable = false,
+        durationSeconds = initialPage.videoDetails?.lengthSeconds?.toIntOrNull() ?: 0,
+        isAvailable = true,
         isExplicit = false,
         likeStatus = null,
         thumbnails =
@@ -225,7 +236,7 @@ internal fun YouTubeInitialPage.toTrack(): Track {
                 ?.toListThumbnail() ?: listOf(),
         title = initialPage.videoDetails?.title ?: "",
         videoId = initialPage.videoDetails?.videoId ?: "",
-        videoType = "",
+        videoType = MERGING_DATA_TYPE.YOUTUBE_FALLBACK_VIDEO,
         category = "",
         feedbackTokens = null,
         resultType = "",

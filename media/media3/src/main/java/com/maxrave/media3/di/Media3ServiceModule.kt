@@ -47,6 +47,8 @@ import com.maxrave.common.Config.MAIN_PLAYER
 import com.maxrave.common.Config.PLAYER_CACHE
 import com.maxrave.common.Config.SERVICE_SCOPE
 import com.maxrave.common.MERGING_DATA_TYPE
+import com.maxrave.domain.data.entities.NewFormatEntity
+import com.maxrave.domain.extension.hasExpiredPlaybackUrl
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.handler.DownloadHandler
@@ -223,10 +225,19 @@ private fun provideResolvingDataSourceFactory(
     coroutineScope: CoroutineScope,
 ): DataSource.Factory {
     val chunkLength = 10 * 512 * 1024L
+    val fallbackVideoCachePrefix = "${MERGING_DATA_TYPE.VIDEO}${MERGING_DATA_TYPE.YOUTUBE_FALLBACK_VIDEO}"
     return ResolvingDataSource.Factory(cacheDataSourceFactory) { dataSpec ->
         val mediaId = dataSpec.key ?: error("No media id")
+        val isFallbackVideoRequest = mediaId.startsWith(fallbackVideoCachePrefix)
+        val isVideoRequest = isFallbackVideoRequest || mediaId.startsWith(MERGING_DATA_TYPE.VIDEO)
+        val streamVideoId =
+            when {
+                isFallbackVideoRequest -> mediaId.removePrefix(fallbackVideoCachePrefix)
+                isVideoRequest -> mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+                else -> mediaId
+            }
         Logger.w("Stream", mediaId)
-        Logger.w("Stream", mediaId.startsWith(MERGING_DATA_TYPE.VIDEO).toString())
+        Logger.w("Stream", isVideoRequest.toString())
         val length = if (dataSpec.length >= 0) dataSpec.length else 1
         if (downloadCache.isCached(
                 mediaId,
@@ -235,13 +246,7 @@ private fun provideResolvingDataSourceFactory(
             )
         ) {
             coroutineScope.launch(Dispatchers.IO) {
-                streamRepository.updateFormat(
-                    if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {
-                        mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
-                    } else {
-                        mediaId
-                    },
-                )
+                streamRepository.updateFormat(streamVideoId)
             }
             Logger.w("Stream", "Downloaded $mediaId")
             return@Factory dataSpec
@@ -249,13 +254,7 @@ private fun provideResolvingDataSourceFactory(
         val playerCached = playerCache.isCached(mediaId, dataSpec.position, chunkLength)
         if (playerCached) {
             coroutineScope.launch(Dispatchers.IO) {
-                streamRepository.updateFormat(
-                    if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {
-                        mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
-                    } else {
-                        mediaId
-                    },
-                )
+                streamRepository.updateFormat(streamVideoId)
             }
             Logger.w("Stream", "Cached $mediaId")
             // Don't return bare video ID as URI — CacheDataSource.openNextSource()
@@ -265,28 +264,25 @@ private fun provideResolvingDataSourceFactory(
         var dataSpecReturn: DataSpec = dataSpec
         var resolved = false
         runBlocking(Dispatchers.IO) {
-            if (mediaId.contains(MERGING_DATA_TYPE.VIDEO)) {
-                val id = mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
-                streamRepository.getNewFormat(id).lastOrNull()?.let {
+            if (isVideoRequest) {
+                streamRepository.getNewFormat(streamVideoId).lastOrNull()?.let {
                     val videoUrl = it.videoUrl
-                    if (videoUrl != null && it.expiredTime > now()) {
+                    if (videoUrl != null && it.hasFreshPlaybackUrls(isVideoContent = isVideoRequest)) {
                         Logger.d("Stream", videoUrl)
                         Logger.w("Stream", "Video from format")
-                        val is403Url = streamRepository.is403Url(videoUrl).firstOrNull() != false
-                        Logger.d("Stream", "is 403 $is403Url")
-                        if (!is403Url) {
-                            dataSpecReturn = dataSpec.withUri(videoUrl.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
-                            resolved = true
-                            return@runBlocking
-                        }
+                        dataSpecReturn = dataSpec.withUri(videoUrl.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
+                        resolved = true
+                        return@runBlocking
                     }
                 }
                 streamRepository
                     .getStream(
                         dataStoreManager,
-                        id,
+                        streamVideoId,
                         isDownloading = false,
                         isVideo = true,
+                        muxed = isFallbackVideoRequest,
+                        playFallbackVideo = isFallbackVideoRequest,
                     ).lastOrNull()
                     ?.let {
                         Logger.d("Stream", it)
@@ -295,24 +291,20 @@ private fun provideResolvingDataSourceFactory(
                         resolved = true
                     }
             } else {
-                streamRepository.getNewFormat(mediaId).lastOrNull()?.let {
+                streamRepository.getNewFormat(streamVideoId).lastOrNull()?.let {
                     val audioUrl = it.audioUrl
-                    if (audioUrl != null && it.expiredTime > now()) {
+                    if (audioUrl != null && it.hasFreshPlaybackUrls(isVideoContent = isVideoRequest)) {
                         Logger.d("Stream", audioUrl)
                         Logger.w("Stream", "Audio from format")
-                        val is403Url = streamRepository.is403Url(audioUrl).firstOrNull() != false
-                        Logger.d("Stream", "is 403 $is403Url")
-                        if (!is403Url) {
-                            dataSpecReturn = dataSpec.withUri(audioUrl.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
-                            resolved = true
-                            return@runBlocking
-                        }
+                        dataSpecReturn = dataSpec.withUri(audioUrl.toUri()).subrange(dataSpec.uriPositionOffset, chunkLength)
+                        resolved = true
+                        return@runBlocking
                     }
                 }
                 streamRepository
                     .getStream(
                         dataStoreManager,
-                        mediaId,
+                        streamVideoId,
                         isDownloading = false,
                         isVideo = false,
                     ).lastOrNull()
@@ -330,6 +322,45 @@ private fun provideResolvingDataSourceFactory(
         }
         return@Factory dataSpecReturn
     }
+}
+
+private val cachedMuxedFallbackItags =
+    setOf(
+        17,
+        18,
+        22,
+        36,
+        37,
+        38,
+        43,
+        44,
+        45,
+        46,
+        59,
+        78,
+        82,
+        83,
+        84,
+        85,
+        100,
+        101,
+        102,
+    )
+
+private val cachedRequestedAudioItags = setOf(250, 251, 774)
+private val cachedRequestedVideoItags = setOf(134, 136, 137)
+
+internal fun NewFormatEntity.hasFreshPlaybackUrls(isVideoContent: Boolean = false): Boolean =
+    expiredTime > now() &&
+        !audioUrl.hasExpiredPlaybackUrl() &&
+        !videoUrl.hasExpiredPlaybackUrl() &&
+        (!isVideoContent || itag in cachedMuxedFallbackItags || itag in cachedRequestedAudioItags || itag in cachedRequestedVideoItags) &&
+        !audioUrl.isManifestPlaybackUrl() &&
+        !videoUrl.isManifestPlaybackUrl()
+
+private fun String?.isManifestPlaybackUrl(): Boolean {
+    if (this == null) return false
+    return contains(".m3u8") || contains(".mpd") || contains("manifest")
 }
 
 @UnstableApi

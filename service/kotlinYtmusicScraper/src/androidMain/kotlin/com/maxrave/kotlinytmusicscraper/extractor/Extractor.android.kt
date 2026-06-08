@@ -21,16 +21,24 @@ actual class Extractor {
     private var newPipeDownloader = NewPipeDownloaderImpl(proxy = null)
     private var braveNewPipeDownloader = BraveNewPipeDownloaderImpl(proxy = null)
 
+    @Volatile
+    private var cookie: String? = null
+
     actual fun init() {
         NewPipe.init(newPipeDownloader)
         BraveNewPipe.init(braveNewPipeDownloader)
     }
 
     actual fun logIn(cookie: String?) {
+        this.cookie = cookie
         ServiceList.YouTube.tokens = cookie ?: ""
+        newPipeDownloader.logIn(cookie)
+        braveNewPipeDownloader.logIn(cookie)
     }
 
     actual fun newPipePlayer(videoId: String): List<Pair<Int, String>> {
+        var pipePipeStreams = emptyList<Pair<Int, String>>()
+        var pipePipeHasReachableRequiredItags = false
         try {
             val streamInfo =
                 StreamInfo.getInfo(ServiceList.YouTube, "https://music.youtube.com/watch?v=$videoId")
@@ -38,34 +46,50 @@ actual class Extractor {
             val pipeResult =
                 streamsList.mapNotNull {
                     (it.itagItem?.id ?: return@mapNotNull null) to it.content
-                }
+                }.toMutableList()
+            val manifest = streamInfo.dashMpdUrl.takeIf { !it.isNullOrEmpty() } ?: streamInfo.hlsUrl
+            if (!manifest.isNullOrEmpty()) pipeResult.add(96 to manifest)
+            val reachablePipeResult = pipeResult.withoutUnreachableRequiredStreams { url -> headCheckStreamUrl(url, cookie) }
+            pipePipeStreams = reachablePipeResult
             if (!pipeResult.hasRequiredItags()) {
                 Logger.d(
                     TAG,
                     "PipePipe missing required itags for $videoId (got=${pipeResult.map { it.first }}), falling back to BravePipe",
                 )
-            } else if (!pipeResult.headCheckRandomStream()) {
+            } else if (!reachablePipeResult.hasRequiredItags()) {
                 Logger.d(
                     TAG,
-                    "PipePipe stream URL HEAD check failed (non 2xx) for $videoId, falling back to BravePipe",
+                    "PipePipe required stream URL health check failed for $videoId, falling back to BravePipe",
                 )
             } else {
-                return pipeResult
+                pipePipeHasReachableRequiredItags = true
+                return reachablePipeResult
             }
         } catch (e: Throwable) {
             Logger.w(TAG, "PipePipe extractor failed for $videoId: ${e.message}, falling back to BravePipe")
         }
 
-        return runCatching {
-            val streamInfo =
-                BraveStreamInfo.getInfo(BraveServiceList.YouTube, "https://www.youtube.com/watch?v=$videoId")
-            val streamsList = streamInfo.audioStreams + streamInfo.videoStreams + streamInfo.videoOnlyStreams
-            streamsList.mapNotNull {
-                (it.itagItem?.id ?: return@mapNotNull null) to it.content
-            }
-        }.onFailure {
-            Logger.w(TAG, "BravePipe extractor failed for $videoId: ${it.message}")
-        }.getOrElse { emptyList() }
+        val braveResult =
+            runCatching {
+                val streamInfo =
+                    BraveStreamInfo.getInfo(BraveServiceList.YouTube, "https://www.youtube.com/watch?v=$videoId")
+                val streamsList = streamInfo.audioStreams + streamInfo.videoStreams + streamInfo.videoOnlyStreams
+                val temp =
+                    streamsList
+                        .mapNotNull {
+                            (it.itagItem?.id ?: return@mapNotNull null) to it.content
+                        }.toMutableList()
+                val manifest = streamInfo.dashMpdUrl.takeIf { !it.isNullOrEmpty() } ?: streamInfo.hlsUrl
+                if (!manifest.isNullOrEmpty()) temp.add(96 to manifest)
+                temp.toList().withoutUnreachableRequiredStreams { url -> headCheckStreamUrl(url, cookie) }
+            }.onFailure {
+                Logger.w(TAG, "BravePipe extractor failed for $videoId: ${it.message}")
+            }.getOrElse { emptyList() }
+
+        return pipePipeStreams.selectReachablePipePipeStreams(
+            bravePipeStreams = braveResult,
+            pipePipeHasReachableRequiredItags = pipePipeHasReachableRequiredItags,
+        )
     }
 
     actual fun mergeAudioVideoDownload(filePath: String): DownloadProgress {

@@ -27,6 +27,29 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 
+private val muxedFallbackItags =
+    setOf(
+        17,
+        18,
+        22,
+        36,
+        37,
+        38,
+        43,
+        44,
+        45,
+        46,
+        59,
+        78,
+        82,
+        83,
+        84,
+        85,
+        100,
+        101,
+        102,
+    )
+
 internal class StreamRepositoryImpl(
     private val localDataSource: LocalDataSource,
     private val youTube: YouTube,
@@ -85,6 +108,7 @@ internal class StreamRepositoryImpl(
         isDownloading: Boolean,
         isVideo: Boolean,
         muxed: Boolean,
+        playFallbackVideo: Boolean,
     ): Flow<String?> =
         flow {
             val itag =
@@ -94,7 +118,7 @@ internal class StreamRepositoryImpl(
                     QUALITY.itags.getOrNull(QUALITY.items.indexOf(dataStoreManager.quality.first()))
                 }
             val videoItag =
-                if (!muxed) {
+                if (!muxed || playFallbackVideo) {
                     VIDEO_QUALITY.itags.getOrNull(
                         VIDEO_QUALITY.items.indexOf(
                             if (isDownloading) {
@@ -142,32 +166,28 @@ internal class StreamRepositoryImpl(
                     )
                     Logger.w("Stream", "Get stream for video $isVideo")
                     val videoFormat =
-                        formatList.find { it.itag == videoItag }
-                            ?: formatList.find { it.itag == 136 }
-                            ?: formatList.find { it.itag == 134 }
-                            ?: formatList.find { !it.isAudio && it.url.isNullOrEmpty().not() }
+                        selectVideoFormat(
+                            formatList = formatList,
+                            videoItag = videoItag,
+                            isManifestUrl = youTube::isManifestUrl,
+                        )
                     val audioFormat =
-                        formatList.find { it.itag == itag } ?: if (itag == 774) {
-                            formatList.find { it.itag == 141 }
-                        } else {
-                            formatList.find { it.isAudio && it.url.isNullOrEmpty().not() }
-                        }
-                    var format =
-                        if (isVideo) {
-                            videoFormat
-                        } else {
-                            audioFormat
-                        }
-                    if (format == null) {
-                        format = formatList.lastOrNull { it.url.isNullOrEmpty().not() }
-                    }
-                    if (muxed) {
-                        format = formatList
-                            .filter {
-                                val url = it.url
-                                url != null && youTube.isManifestUrl(url)
-                            }.maxByOrNull { it.width ?: 0 } ?: formatList.find { it.itag == videoItag }
-                    }
+                        selectAudioFormat(
+                            formatList = formatList,
+                            audioItag = itag,
+                        )
+                    val format =
+                        selectPlaybackFormat(
+                            formatList = formatList,
+                            isVideo = isVideo,
+                            muxed = muxed,
+                            playFallbackVideo = playFallbackVideo,
+                            preferMuxedFallbackBeforeOtherAudio = data.third == MediaType.Video,
+                            audioItag = itag,
+                            videoItag = videoItag,
+                            isManifestUrl = youTube::isManifestUrl,
+                        )
+                    val selectedUrl = format?.toPlaybackUrl(cpn = data.first, youTube = youTube)
                     Logger.w("Stream", "Selected hls ${response.streamingData?.hlsManifestUrl}")
                     Logger.w("Stream", "format: $format")
                     Logger.d("Stream", "expireInSeconds ${response.streamingData?.expiresInSeconds}")
@@ -209,9 +229,19 @@ internal class StreamRepositoryImpl(
                             Logger.d("Stream", "No working Tidal endpoint, skipping metadata fetch")
                         }
                     }
+                    val cachedUrls =
+                        cachedPlaybackUrls(
+                            selectedFormat = format,
+                            videoFormat = videoFormat,
+                            audioFormat = audioFormat,
+                            muxed = muxed,
+                            playFallbackVideo = playFallbackVideo,
+                            cpn = data.first,
+                            isManifestUrl = youTube::isManifestUrl,
+                        )
                     insertNewFormat(
                         NewFormatEntity(
-                            videoId = if (VIDEO_QUALITY.itags.contains(format?.itag)) "${MERGING_DATA_TYPE.VIDEO}$videoId" else videoId,
+                            videoId = if (!muxed && VIDEO_QUALITY.itags.contains(format?.itag)) "${MERGING_DATA_TYPE.VIDEO}$videoId" else videoId,
                             itag = format?.itag ?: itag ?: 141,
                             mimeType =
                                 Regex("""([^;]+);\s*codecs=["']([^"']+)["']""")
@@ -251,42 +281,14 @@ internal class StreamRepositoryImpl(
                                 ),
                             cpn = data.first,
                             expiredTime = now().plusSeconds(response.streamingData?.expiresInSeconds?.toLong() ?: 0L),
-                            audioUrl = if (muxed) response.streamingData?.hlsManifestUrl else format?.url,
-                            videoUrl = if (muxed) response.streamingData?.hlsManifestUrl else videoFormat?.url,
+                            audioUrl = cachedUrls.audioUrl,
+                            videoUrl = cachedUrls.videoUrl,
                             bpm = tidalBpm,
                             musicKey = tidalMusicKey,
                             keyScale = tidalKeyScale,
                         ),
                     )
-                    if (data.first != null) {
-                        emit(
-                            if (muxed) {
-                                response.streamingData?.hlsManifestUrl
-                            } else {
-                                format?.url?.let { url ->
-                                    if (youTube.isManifestUrl(url)) {
-                                        url.plus("&cpn=${data.first}")
-                                    } else {
-                                        url.plus("&cpn=${data.first}&range=0-${format.contentLength ?: 10000000}")
-                                    }
-                                }
-                            },
-                        )
-                    } else {
-                        emit(
-                            if (muxed) {
-                                response.streamingData?.hlsManifestUrl
-                            } else {
-                                format?.url?.let { url ->
-                                    if (youTube.isManifestUrl(url)) {
-                                        url
-                                    } else {
-                                        url.plus("&range=0-${format.contentLength ?: 10000000}")
-                                    }
-                                }
-                            },
-                        )
-                    }
+                    emit(selectedUrl)
                 }.onFailure {
                     it.printStackTrace()
                     Logger.e("Stream", "Error: ${it.message}")
@@ -388,5 +390,203 @@ internal class StreamRepositoryImpl(
                 )
             }
         }
+    }
+}
+
+internal data class CachedPlaybackUrls(
+    val audioUrl: String?,
+    val videoUrl: String?,
+)
+
+internal fun selectPlaybackFormat(
+    formatList: List<PlayerResponse.StreamingData.Format>,
+    isVideo: Boolean,
+    muxed: Boolean,
+    playFallbackVideo: Boolean,
+    preferMuxedFallbackBeforeOtherAudio: Boolean = false,
+    audioItag: Int?,
+    videoItag: Int,
+    isManifestUrl: (String) -> Boolean,
+): PlayerResponse.StreamingData.Format? {
+    val videoFormat =
+        selectVideoFormat(
+            formatList = formatList,
+            videoItag = videoItag,
+            isManifestUrl = isManifestUrl,
+        )
+    val audioFormat =
+        selectAudioFormat(
+            formatList = formatList,
+            audioItag = audioItag,
+            preferMuxedFallbackBeforeOtherAudio = preferMuxedFallbackBeforeOtherAudio,
+        )
+
+    if (muxed) {
+        val muxedFallbackFormat = selectMuxedFallbackFormat(formatList)
+        if (!playFallbackVideo) {
+            return formatList.findPlayable { it.itag == videoItag } ?: muxedFallbackFormat
+        }
+
+        val manifestFallback =
+            formatList
+                .filter { format ->
+                    val url = format.url
+                    url != null && isManifestUrl(url)
+                }.maxByOrNull { it.width ?: 0 }
+
+        return formatList.findDirectPlayable(isManifestUrl) { it.itag == videoItag }
+            ?: formatList.findPlayable { it.itag == videoItag }
+            ?: videoFormat?.takeUnless { it.url?.let(isManifestUrl) == true }
+            ?: muxedFallbackFormat
+            ?: videoFormat
+            ?: manifestFallback
+    }
+
+    return if (isVideo) {
+        videoFormat
+    } else {
+        audioFormat
+    } ?: formatList.lastOrNull { it.hasPlayableUrl() }
+}
+
+internal fun cachedPlaybackUrls(
+    selectedFormat: PlayerResponse.StreamingData.Format?,
+    videoFormat: PlayerResponse.StreamingData.Format?,
+    audioFormat: PlayerResponse.StreamingData.Format? = null,
+    muxed: Boolean,
+    playFallbackVideo: Boolean = false,
+    cpn: String? = null,
+    isManifestUrl: (String) -> Boolean = { false },
+): CachedPlaybackUrls {
+    val selectedUrl = selectedFormat?.toCleanPlaybackUrl(cpn, isManifestUrl)
+    val audioUrl = audioFormat?.toCleanPlaybackUrl(cpn, isManifestUrl)
+    val videoUrl = videoFormat?.toCleanPlaybackUrl(cpn, isManifestUrl)
+    val selectedIsMuxedFallback = selectedFormat?.itag in muxedFallbackItags
+    val selectedIsVideoOnly = selectedFormat?.isAudio == false && !selectedIsMuxedFallback
+
+    if (muxed && playFallbackVideo && selectedIsVideoOnly) {
+        return CachedPlaybackUrls(
+            audioUrl = audioUrl,
+            videoUrl = selectedUrl,
+        )
+    }
+
+    return CachedPlaybackUrls(
+        audioUrl = selectedUrl,
+        videoUrl = if (muxed || selectedIsMuxedFallback) selectedUrl else videoUrl,
+    )
+}
+
+private fun PlayerResponse.StreamingData.Format.toCleanPlaybackUrl(
+    cpn: String?,
+    isManifestUrl: (String) -> Boolean,
+): String? {
+    val sourceUrl = url ?: return null
+    return appendPlaybackQueryParameters(
+        sourceUrl = sourceUrl,
+        cpn = cpn,
+        isManifestUrl = isManifestUrl(sourceUrl),
+        contentLength = contentLength,
+    )
+}
+
+private fun selectVideoFormat(
+    formatList: List<PlayerResponse.StreamingData.Format>,
+    videoItag: Int,
+    isManifestUrl: (String) -> Boolean,
+): PlayerResponse.StreamingData.Format? =
+    formatList.findDirectPlayable(isManifestUrl) { it.itag == videoItag }
+        ?: formatList.findPlayable { it.itag == videoItag }
+        ?: formatList.findDirectPlayable(isManifestUrl) { it.itag == 136 }
+        ?: formatList.findPlayable { it.itag == 136 }
+        ?: formatList.findDirectPlayable(isManifestUrl) { it.itag == 134 }
+        ?: formatList.findPlayable { it.itag == 134 }
+        ?: formatList.findDirectPlayable(isManifestUrl) { !it.isAudio }
+        ?: formatList.findPlayable { !it.isAudio }
+
+private fun selectAudioFormat(
+    formatList: List<PlayerResponse.StreamingData.Format>,
+    audioItag: Int?,
+    preferMuxedFallbackBeforeOtherAudio: Boolean = false,
+): PlayerResponse.StreamingData.Format? =
+    formatList.findPlayable { it.itag == audioItag }
+        ?: if (audioItag == 774) {
+            formatList.findPlayable { it.itag == 141 }
+                ?: if (preferMuxedFallbackBeforeOtherAudio) selectMuxedFallbackFormat(formatList) else null
+        } else {
+            if (preferMuxedFallbackBeforeOtherAudio) {
+                selectMuxedFallbackFormat(formatList) ?: formatList.findPlayable { it.isAudio }
+            } else {
+                formatList.findPlayable { it.isAudio }
+            }
+        }
+        ?: selectMuxedFallbackFormat(formatList)
+
+private fun selectMuxedFallbackFormat(formatList: List<PlayerResponse.StreamingData.Format>): PlayerResponse.StreamingData.Format? =
+    formatList.findPlayable { it.itag == 18 }
+        ?: formatList.findPlayable { it.itag == 22 }
+        ?: formatList.findPlayable { it.itag in muxedFallbackItags }
+
+private fun List<PlayerResponse.StreamingData.Format>.findDirectPlayable(
+    isManifestUrl: (String) -> Boolean,
+    predicate: (PlayerResponse.StreamingData.Format) -> Boolean,
+): PlayerResponse.StreamingData.Format? =
+    find { format ->
+        val url = format.url
+        predicate(format) && !url.isNullOrEmpty() && !isManifestUrl(url)
+    }
+
+private fun List<PlayerResponse.StreamingData.Format>.findPlayable(
+    predicate: (PlayerResponse.StreamingData.Format) -> Boolean,
+): PlayerResponse.StreamingData.Format? =
+    find { format -> predicate(format) && format.hasPlayableUrl() }
+
+private fun PlayerResponse.StreamingData.Format.hasPlayableUrl(): Boolean = !url.isNullOrEmpty()
+
+private fun PlayerResponse.StreamingData.Format.toPlaybackUrl(
+    cpn: String?,
+    youTube: YouTube,
+): String? {
+    val sourceUrl = url ?: return null
+    return appendPlaybackQueryParameters(
+        sourceUrl = sourceUrl,
+        cpn = cpn,
+        isManifestUrl = youTube.isManifestUrl(sourceUrl),
+        contentLength = contentLength,
+    )
+}
+
+internal fun appendPlaybackQueryParameters(
+    sourceUrl: String,
+    @Suppress("UNUSED_PARAMETER")
+    cpn: String?,
+    isManifestUrl: Boolean,
+    @Suppress("UNUSED_PARAMETER")
+    contentLength: Long?,
+): String {
+    if (isManifestUrl) return sourceUrl
+    return sourceUrl.withoutPlaybackQueryParameters("range")
+}
+
+private fun String.withoutPlaybackQueryParameters(vararg names: String): String {
+    val queryStart = indexOf('?')
+    if (queryStart < 0) return this
+    val fragmentIndex = indexOf('#')
+    val fragmentStart = fragmentIndex.takeIf { it >= 0 } ?: length
+    val query = substring(queryStart + 1, fragmentStart)
+    if (query.isEmpty()) return this
+
+    val removeNames = names.toSet()
+    val retainedParameters =
+        query.split('&').filterNot { parameter ->
+            parameter.substringBefore('=') in removeNames
+        }
+    val baseUrl = substring(0, queryStart)
+    val fragment = if (fragmentIndex >= 0) substring(fragmentIndex) else ""
+
+    return if (retainedParameters.isEmpty()) {
+        baseUrl + fragment
+    } else {
+        "$baseUrl?${retainedParameters.joinToString("&")}$fragment"
     }
 }

@@ -22,6 +22,7 @@ interface StreamRepository {
         isDownloading: Boolean,
         isVideo: Boolean,
         muxed: Boolean = false, // m3u8 or mp4 (both contain audio and video)
+        playFallbackVideo: Boolean = false,
     ): Flow<String?>
 
     fun initPlayback(

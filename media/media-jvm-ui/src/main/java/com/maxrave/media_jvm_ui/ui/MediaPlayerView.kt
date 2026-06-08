@@ -1,6 +1,7 @@
 package com.maxrave.media_jvm_ui.ui
 
 import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,7 +29,7 @@ import androidx.compose.ui.awt.SwingPanel
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -42,6 +43,7 @@ import com.maxrave.domain.data.model.streams.TimeLine
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
 import com.simpmusic.media_jvm.VlcPlayerAdapter
 import com.simpmusic.media_jvm.VlcVideoSurfacePanel
+import com.simpmusic.media_jvm.playEmbeddedVlcVideo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.swing.Swing
@@ -49,7 +51,6 @@ import org.koin.compose.koinInject
 import uk.co.caprica.vlcj.factory.MediaPlayerFactory
 import uk.co.caprica.vlcj.player.base.MediaPlayer
 import uk.co.caprica.vlcj.player.base.MediaPlayerEventAdapter
-import java.awt.Dimension
 import javax.swing.JPanel
 
 @Composable
@@ -79,14 +80,14 @@ fun MediaPlayerViewWithUrl(
                         // VLCJ deadlocks if you call player methods from the event callback thread.
                         // Dispatch replay onto the Swing EDT to avoid the deadlock.
                         scope.launch(Dispatchers.Swing) {
-                            mediaPlayer.media().play(url)
+                            playEmbeddedVlcVideo(mediaPlayer, url)
                         }
                     }
                 },
             )
 
             videoPanel = panel
-            player.media().play(url)
+            playEmbeddedVlcVideo(player, url)
         }
         onDispose {
             vlcPlayer?.release()
@@ -143,11 +144,9 @@ fun MediaPlayerViewWithSubtitleJvm(
     val player: VlcPlayerAdapter = koinInject<VlcPlayerAdapter>()
 
     val state by mediaPlayerHandler.nowPlayingState.collectAsState()
-    val videoCanvas by player.currentVideoSurface.collectAsState()
+    val videoFrame by player.currentVideoFrame.collectAsState()
 
-    var sizePx by remember { mutableStateOf(0 to 0) }
-
-    val showArtwork = videoCanvas == null
+    val showArtwork = videoFrame == null
 
     val artworkUri = state.songEntity?.thumbnails
 
@@ -199,18 +198,9 @@ fun MediaPlayerViewWithSubtitleJvm(
     Box(
         modifier =
             modifier
-                .graphicsLayer { clip = true }
-                .onGloballyPositioned {
-                    val width = it.size.width
-                    val height = it.size.height
-                    sizePx = width to height
-                },
+                .graphicsLayer { clip = true },
         contentAlignment = Alignment.Center,
     ) {
-        // SwingPanel (native Swing component) does not support Compose animation layers
-        // (alpha, z-ordering). Using Crossfade here causes the old and new SwingPanel to
-        // coexist during the animation, leading to the video not visually switching.
-        // Use a simple conditional instead so the old panel is removed immediately.
         if (showArtwork) {
             AsyncImage(
                 model =
@@ -229,24 +219,17 @@ fun MediaPlayerViewWithSubtitleJvm(
                         .align(Alignment.Center),
             )
         } else {
-            val canvas = videoCanvas
-            if (canvas != null && sizePx.first > 0 && sizePx.second > 0) {
-                key(canvas) {
-                    SwingPanel(
-                        factory = {
-                            JPanel(java.awt.BorderLayout()).apply {
-                                background = java.awt.Color.BLACK
-                                isOpaque = true
-                                preferredSize = Dimension(sizePx.first, sizePx.second)
-                                add(canvas, java.awt.BorderLayout.CENTER)
-                            }
-                        },
-                        modifier =
-                            Modifier
-                                .fillMaxSize(),
-                        background = Color.Black,
-                    )
-                }
+            val frame = videoFrame
+            if (frame != null) {
+                Image(
+                    bitmap = frame.image.toComposeImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier =
+                        Modifier
+                            .fillMaxSize()
+                            .background(Color.Black),
+                )
             }
         }
         if (lyricsData != null && shouldShowSubtitle) {

@@ -85,6 +85,32 @@ private const val DOWNLOAD_USER_AGENT =
 private const val DEFAULT_PARALLEL_DOWNLOADS = 4
 private const val CHUNK_SIZE = 1024L * 1024L // 1MB per chunk
 
+internal fun sapisidAuthorizationHeader(
+    cookieMap: Map<String, String>,
+    epochSeconds: Long,
+    origin: String = "https://music.youtube.com",
+): String? {
+    val sapisidCookie = cookieMap["SAPISID"] ?: cookieMap["__Secure-3PAPISID"]
+    val onePartySapisidCookie = cookieMap["__Secure-1PAPISID"]
+    val threePartySapisidCookie = cookieMap["__Secure-3PAPISID"]
+
+    return listOfNotNull(
+        sapisidCookie?.let { sidAuthorizationPart("SAPISIDHASH", it, epochSeconds, origin) },
+        onePartySapisidCookie?.let { sidAuthorizationPart("SAPISID1PHASH", it, epochSeconds, origin) },
+        threePartySapisidCookie?.let { sidAuthorizationPart("SAPISID3PHASH", it, epochSeconds, origin) },
+    ).joinToString(" ").ifBlank { null }
+}
+
+private fun sidAuthorizationPart(
+    scheme: String,
+    cookie: String,
+    epochSeconds: Long,
+    origin: String,
+): String {
+    val hash = sha1("$epochSeconds $cookie $origin")
+    return "$scheme ${epochSeconds}_$hash"
+}
+
 class Ytmusic {
     val normalJson =
         Json {
@@ -219,12 +245,13 @@ class Ytmusic {
                 val cookie = customCookie ?: this@Ytmusic.cookie
                 cookie?.let { cookie ->
                     append("Cookie", cookie)
-                    if ("SAPISID" !in cookieMap || "__Secure-3PAPISID" !in cookieMap) return@let
-                    val currentTime = now().toInstant(TimeZone.currentSystemDefault()).epochSeconds / 1000
-                    val sapisidCookie = cookieMap["SAPISID"] ?: cookieMap["__Secure-3PAPISID"]
-                    val sapisidHash = sha1("$currentTime $sapisidCookie https://music.youtube.com")
-                    Logger.d(TAG, "SAPI SID Hash: SAPISIDHASH ${currentTime}_$sapisidHash")
-                    append("Authorization", "SAPISIDHASH ${currentTime}_$sapisidHash")
+                    val authorizationCookieMap =
+                        if (customCookie == null) cookieMap else parseCookieString(customCookie)
+                    val currentTime = now().toInstant(TimeZone.currentSystemDefault()).epochSeconds
+                    sapisidAuthorizationHeader(authorizationCookieMap, currentTime)?.let { authorization ->
+                        Logger.d(TAG, "SAPI SID authorization header set")
+                        append("Authorization", authorization)
+                    }
                 }
             }
         }
@@ -234,13 +261,11 @@ class Ytmusic {
 
     @OptIn(ExperimentalTime::class)
     internal fun getAuthorizationHeader(): String? =
-        cookie?.let { cookie ->
-            if ("SAPISID" !in cookieMap || "__Secure-3PAPISID" !in cookieMap) null
-            val currentTime = now().toInstant(TimeZone.currentSystemDefault()).epochSeconds / 1000
-            val sapisidCookie = cookieMap["SAPISID"] ?: cookieMap["__Secure-3PAPISID"]
-            val sapisidHash = sha1("$currentTime $sapisidCookie https://music.youtube.com")
-            Logger.d(TAG, "SAPI SID Hash: SAPISIDHASH ${currentTime}_$sapisidHash")
-            "SAPISIDHASH ${currentTime}_$sapisidHash"
+        cookie?.let {
+            val currentTime = now().toInstant(TimeZone.currentSystemDefault()).epochSeconds
+            sapisidAuthorizationHeader(cookieMap, currentTime)?.also { authorization ->
+                Logger.d(TAG, "SAPI SID authorization header set")
+            }
         }
 
     fun getNewPipePlayer(videoId: String): List<Pair<Int, String>> = extractor.newPipePlayer(videoId)
@@ -358,6 +383,7 @@ class Ytmusic {
         cookie: String,
         visitorData: String?,
         poToken: String,
+        cpn: String?,
     ) = httpClient.post("https://www.youtube.com/youtubei/v1/player") {
         accept(ContentType.Application.Json)
         contentType(ContentType.Application.Json)
@@ -365,18 +391,25 @@ class Ytmusic {
         header("Origin", "https://www.youtube.com")
         header("Sec-Fetch-Mode", "navigate")
         header(HttpHeaders.UserAgent, IOS.userAgent)
-        header(
-            "Set-Cookie",
-            cookie,
-        )
-        header("X-Goog-Visitor-Id", visitorData ?: this@Ytmusic.visitorData)
+        header("Cookie", cookie)
+        sapisidAuthorizationHeader(
+            parseCookieString(cookie),
+            now().toInstant(TimeZone.currentSystemDefault()).epochSeconds,
+            origin = "https://www.youtube.com",
+        )?.let { authorization ->
+            Logger.d(TAG, "YouTube SAPI SID authorization header set")
+            header("Authorization", authorization)
+        }
+        (visitorData ?: this@Ytmusic.visitorData)?.let {
+            header("X-Goog-Visitor-Id", it)
+        }
         header("X-YouTube-Client-Name", IOS.clientName)
         header("X-YouTube-Client-Version", IOS.clientVersion)
         setBody(
             PlayerBody(
-                context = IOS.toContext(locale, null),
+                context = IOS.toContext(locale, visitorData ?: this@Ytmusic.visitorData),
                 playlistId = null,
-                cpn = null,
+                cpn = cpn,
                 videoId = videoId,
                 playbackContext = PlayerBody.PlaybackContext(),
                 serviceIntegrityDimensions =

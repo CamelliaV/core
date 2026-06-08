@@ -24,3 +24,7 @@ kotlin {
         implementation(libs.vlcj)
     }
 }
+
+dependencies {
+    testImplementation(libs.junit)
+}

@@ -483,6 +483,19 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    override val playYouTubeFallbackVideo =
+        settingsDataStore.data.map { preferences ->
+            preferences[PLAY_YOUTUBE_FALLBACK_VIDEO] ?: FALSE
+        }
+
+    override suspend fun setPlayYouTubeFallbackVideo(play: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[PLAY_YOUTUBE_FALLBACK_VIDEO] = if (play) TRUE else FALSE
+            }
+        }
+    }
+
     override val playerVolume: Flow<Float> =
         settingsDataStore.data.map { preferences ->
             preferences[PLAYER_VOLUME] ?: 1.0f
@@ -881,7 +894,7 @@ internal class DataStoreManagerImpl(
 
     override val autoCheckForUpdates =
         settingsDataStore.data.map { preferences ->
-            preferences[AUTO_CHECK_FOR_UPDATES] ?: TRUE
+            preferences[AUTO_CHECK_FOR_UPDATES] ?: FALSE
         }
 
     override suspend fun setAutoCheckForUpdates(autoCheck: Boolean) {
@@ -1429,6 +1442,7 @@ internal class DataStoreManagerImpl(
         val MAX_SONG_CACHE_SIZE = intPreferencesKey("maxSongCacheSize")
         val WATCH_VIDEO_INSTEAD_OF_PLAYING_AUDIO =
             stringPreferencesKey("watch_video_instead_of_playing_audio")
+        val PLAY_YOUTUBE_FALLBACK_VIDEO = stringPreferencesKey("play_youtube_fallback_video")
         val VIDEO_QUALITY = stringPreferencesKey("video_quality")
         val PLAYER_VOLUME = floatPreferencesKey("player_volume")
         val SPDC = stringPreferencesKey("sp_dc")

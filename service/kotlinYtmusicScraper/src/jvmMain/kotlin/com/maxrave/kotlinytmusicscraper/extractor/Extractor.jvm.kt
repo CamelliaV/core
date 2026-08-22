@@ -32,6 +32,13 @@ actual class Extractor {
     }
 
     actual fun newPipePlayer(videoId: String): List<Pair<Int, String>> {
+        // Memoize stream-URL reachability for the whole extraction. The same URL
+        // would otherwise be HEAD-checked up to three times (PipePipe streams,
+        // BravePipe streams, then the selected streams), each a 5s timeout.
+        val reachabilityCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+        val isReachable: (String) -> Boolean = { url ->
+            reachabilityCache.getOrPut(url) { headCheckStreamUrl(url, cookie) }
+        }
         var pipePipeStreams = emptyList<Pair<Int, String>>()
         var pipePipeHasReachableRequiredItags = false
         try {
@@ -46,7 +53,7 @@ actual class Extractor {
             val manifest = streamInfo.dashMpdUrl.takeIf { !it.isNullOrEmpty() } ?: streamInfo.hlsUrl
             if (!manifest.isNullOrEmpty()) temp.add(96 to manifest)
             val pipeResult = temp.toList()
-            val reachablePipeResult = pipeResult.withoutUnreachableRequiredStreams { url -> headCheckStreamUrl(url, cookie) }
+            val reachablePipeResult = pipeResult.withoutUnreachableRequiredStreams(isReachable)
             pipePipeStreams = reachablePipeResult
             if (!pipeResult.hasRequiredItags()) {
                 Logger.d(
@@ -78,7 +85,7 @@ actual class Extractor {
                         }.toMutableList()
                 val manifest = streamInfo.dashMpdUrl.takeIf { !it.isNullOrEmpty() } ?: streamInfo.hlsUrl
                 if (!manifest.isNullOrEmpty()) temp.add(96 to manifest)
-                temp.toList().withoutUnreachableRequiredStreams { url -> headCheckStreamUrl(url, cookie) }
+                temp.toList().withoutUnreachableRequiredStreams(isReachable)
             }.onFailure {
                 Logger.w(TAG, "BravePipe extractor failed for $videoId: ${it.message}")
             }.getOrElse { emptyList() }
@@ -89,7 +96,7 @@ actual class Extractor {
                 pipePipeHasReachableRequiredItags = pipePipeHasReachableRequiredItags,
             )
 
-        if (selectedStreams.hasRequiredItags() && selectedStreams.hasReachableRequiredItags { url -> headCheckStreamUrl(url, cookie) }) {
+        if (selectedStreams.hasRequiredItags() && selectedStreams.hasReachableRequiredItags(isReachable)) {
             return selectedStreams
         }
 

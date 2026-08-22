@@ -6,6 +6,7 @@ internal class VlcFallbackPolicy(
     private val maxRetryCount: Int,
 ) {
     private val audioOnlyVideoIds = ConcurrentHashMap.newKeySet<String>()
+    private val muxedAudioFallbackVideoIds = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     private var retryVideoId: String? = null
@@ -20,6 +21,14 @@ internal class VlcFallbackPolicy(
 
     fun markVideoFallbackToAudio(videoId: String) {
         audioOnlyVideoIds.add(videoId)
+        retryVideoId = videoId
+        retryCount = 0
+    }
+
+    fun shouldUseMuxedAudioFallback(videoId: String): Boolean = muxedAudioFallbackVideoIds.contains(videoId)
+
+    fun markAudioFallbackToMuxed(videoId: String) {
+        muxedAudioFallbackVideoIds.add(videoId)
         retryVideoId = videoId
         retryCount = 0
     }

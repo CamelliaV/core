@@ -10,7 +10,11 @@ import kotlin.concurrent.thread
 import kotlin.io.path.writeText
 
 private const val YTDLP_TAG = "YtDlpStreamExtractor"
-private const val YTDLP_TIMEOUT_SECONDS = 45L
+// yt-dlp is the last-resort extractor and almost always fails here with YouTube's
+// bot challenge (incomplete cookies), so it sits on the failure path before the
+// IOS + PO-token fallback runs. A 45s wait per track made failures feel like hangs;
+// 15s is enough for a healthy yt-dlp run while bounding the dead-end latency.
+private const val YTDLP_TIMEOUT_SECONDS = 15L
 
 private val ytDlpJson =
     Json {

@@ -1352,15 +1352,18 @@ class YouTube {
                         )
                     }
 
+            // The PipePipe/NewPipe path (newPipePlayer) generates its own PO token internally
+            // and works most of the time, but YouTube's 2026 bot detection intermittently
+            // rejects it with LOGIN_REQUIRED ("Sign in to confirm you're not a bot"), even for
+            // logged-in sessions. When that happens, fall back to the IOS + PO-token player
+            // (poTokenPlayer) which sends serviceIntegrityDimensions.poToken explicitly.
+            // Previously this fallback only ran for noLogIn (muxed) playback, leaving normal
+            // logged-in songs with no recourse and a hard "No URL found" failure.
             val response =
-                if (noLogIn) {
-                    resolveNoLoginPlayerResponse(
-                        newPipePlayer = { newPipePlayer(videoId, tempRes) },
-                        poTokenPlayer = { poTokenPlayer(videoId, playlistId, cpn, tempRes) },
-                    )
-                } else {
-                    newPipePlayer(videoId, tempRes)
-                }
+                resolveNoLoginPlayerResponse(
+                    newPipePlayer = { newPipePlayer(videoId, tempRes) },
+                    poTokenPlayer = { poTokenPlayer(videoId, playlistId, cpn, tempRes) },
+                )
             if (response != null) {
                 decodedSigResponse = response
                 Logger.d(TAG, "YouTube Player found URL")

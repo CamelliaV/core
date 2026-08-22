@@ -14,6 +14,12 @@ import java.util.concurrent.Executors
 internal object VlcGoogleVideoRangeProxy {
     private const val TAG = "VlcGoogleVideoRangeProxy"
 
+    enum class PreflightResult {
+        PLAYABLE,
+        FORBIDDEN,
+        UNKNOWN,
+    }
+
     private data class UpstreamMedia(
         val url: String,
         val cookieHeader: String?,
@@ -36,6 +42,51 @@ internal object VlcGoogleVideoRangeProxy {
             audioSlaveUrl = source.audioSlaveUrl?.let { proxyUrlIfNeeded(it, forceProxy, cookieHeader, upstreamProxy) },
         )
 
+    fun preflight(
+        url: String,
+        cookieHeader: String? = null,
+        upstreamProxy: Proxy? = null,
+        connectTimeoutMs: Int = 4_000,
+        readTimeoutMs: Int = 4_000,
+    ): PreflightResult {
+        var connection: HttpURLConnection? = null
+        return try {
+            connection =
+                if (upstreamProxy != null) {
+                    URL(url).openConnection(upstreamProxy) as HttpURLConnection
+                } else {
+                    URL(url).openConnection() as HttpURLConnection
+                }
+            connection.instanceFollowRedirects = true
+            connection.requestMethod = "GET"
+            connection.connectTimeout = connectTimeoutMs
+            connection.readTimeout = readTimeoutMs
+            connection.setRequestProperty("Range", "bytes=0-0")
+            connection.setRequestProperty("User-Agent", YOUTUBE_WEB_USER_AGENT)
+            connection.setRequestProperty("Referer", YOUTUBE_MUSIC_REFERRER)
+            connection.setRequestProperty("Accept", "*/*")
+            cookieHeader?.takeIf { it.isNotBlank() }?.let {
+                connection.setRequestProperty("Cookie", it)
+            }
+
+            val status = connection.responseCode
+            Logger.d(TAG, "Preflight media url host=${URL(url).host} cookie=${!cookieHeader.isNullOrBlank()} proxy=${upstreamProxy != null} status=$status")
+            when (status) {
+                HttpURLConnection.HTTP_UNAUTHORIZED,
+                HttpURLConnection.HTTP_FORBIDDEN,
+                -> PreflightResult.FORBIDDEN
+
+                in 200..399 -> PreflightResult.PLAYABLE
+                else -> PreflightResult.UNKNOWN
+            }
+        } catch (e: Exception) {
+            Logger.w(TAG, "Preflight media url failed: ${e.message}")
+            PreflightResult.UNKNOWN
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
     private fun proxyUrlIfNeeded(
         url: String,
         forceProxy: Boolean,
@@ -43,6 +94,23 @@ internal object VlcGoogleVideoRangeProxy {
         upstreamProxy: Proxy?,
     ): String {
         if (!forceProxy && !url.isGoogleVideoUrl()) return url
+
+        // HLS/DASH manifests must reach VLC's demuxer directly. The byte-range
+        // proxy below treats its target as a single media file, so a manifest
+        // would be streamed as raw bytes and VLC would hit instant EOF
+        // (PLAYING -> ENDED at position 0). VLC fetches the manifest and its
+        // chunks itself, applying the per-request UA/referer from buildVlcOptions.
+        if (url.isManifestUrl()) return url
+
+        // Only route through the local proxy when it actually adds something:
+        // injecting a YouTube Cookie (libVLC's HTTP access can't carry it) or
+        // forwarding through an upstream HTTP/SOCKS proxy. For anonymous playback
+        // VLC fetches googlevideo directly with the UA/referer set in
+        // buildVlcOptions, so proxying would only add a localhost hop plus a
+        // fresh TCP+TLS handshake per range request — pure latency. forceProxy
+        // keeps the test/escape hatch working.
+        val needsProxy = forceProxy || !cookieHeader.isNullOrBlank() || upstreamProxy != null
+        if (!needsProxy) return url
 
         val id = stableId(url)
         upstreamUrls[id] =

@@ -186,6 +186,13 @@ class VlcPlayerAdapter(
     @Volatile
     private var cachedIsLoading = false
 
+    // Diagnostic: timestamp (ms) when a foreground track load began. Used to log
+    // time-to-first-sound (URL extract + proxy + VLC buffering) when the player
+    // first reports `playing`, so the dominant startup cost can be located
+    // instead of guessed. Reset to 0 once logged.
+    @Volatile
+    private var playbackStartRequestedMs = 0L
+
     // Position update job (fallback polling for crossfade detection)
     private var positionUpdateJob: Job? = null
 
@@ -1028,6 +1035,7 @@ class VlcPlayerAdapter(
                 try {
                     internalPlayWhenReady = shouldPlay
                     transitionToState(InternalState.PREPARING)
+                    playbackStartRequestedMs = System.currentTimeMillis()
 
                     // Notify media item transition (fire-and-forget to avoid
                     // blocking VLC thread with runBlocking inside handler)
@@ -1058,15 +1066,17 @@ class VlcPlayerAdapter(
                         if (cachedPrecache?.player != null) {
                             cachedPrecache.player
                         } else {
-                            var source = withContext(Dispatchers.IO) { extractPlayableUrl(mediaItem, shouldForceAudioOnly) }
+                            val extractStartMs = System.currentTimeMillis()
+                            var source = withContext(Dispatchers.IO) { extractPlayableUrlWithPreflight(mediaItem, shouldForceAudioOnly) }
                             if (source == null || source.url.isEmpty()) {
                                 Logger.w(TAG, "First extract failed for $videoId, invalidating and retrying...")
                                 withContext(Dispatchers.IO) {
                                     streamRepository.invalidateFormat(videoId)
                                     streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$videoId")
                                 }
-                                source = withContext(Dispatchers.IO) { extractPlayableUrl(mediaItem, shouldForceAudioOnly) }
+                                source = withContext(Dispatchers.IO) { extractPlayableUrlWithPreflight(mediaItem, shouldForceAudioOnly) }
                             }
+                            Logger.d(TAG, "URL extract took ${System.currentTimeMillis() - extractStartMs}ms for $videoId")
                             if (source == null || source.url.isEmpty()) {
                                 Logger.e(TAG, "Failed to extract playable URL for $videoId after retry")
                                 transitionToState(InternalState.ERROR)
@@ -1074,6 +1084,7 @@ class VlcPlayerAdapter(
                             }
                             val playbackSource = rewriteForVlc(source)
                             resolvedSource = playbackSource
+                            Logger.d(TAG, "Playback source for $videoId: isVideo=${playbackSource.isVideo} proxied=${playbackSource.url.startsWith("http://127.0.0.1:")}")
                             createMediaPlayerInternal(playbackSource)
                         }
 
@@ -1221,6 +1232,10 @@ class VlcPlayerAdapter(
                                 )
                                 return@launch
                             }
+                            if (!fallbackPolicy.shouldUseMuxedAudioFallback(currentVideoId)) {
+                                Logger.w(TAG, "Audio playback failed for $currentVideoId; falling back to muxed audio stream")
+                                fallbackPolicy.markAudioFallbackToMuxed(currentVideoId)
+                            }
                             if (fallbackPolicy.consumeRetry(currentVideoId)) {
                                 val retryCount = fallbackPolicy.currentRetryCount(currentVideoId)
                                 Logger.w(TAG, "Retrying playback (attempt $retryCount/$maxRetryCount) for $currentVideoId")
@@ -1262,6 +1277,11 @@ class VlcPlayerAdapter(
                 override fun playing(mediaPlayer: MediaPlayer) {
                     coroutineScope.launch {
                         if (currentPlayer?.mediaPlayer != mediaPlayer) return@launch
+                        val startedAt = playbackStartRequestedMs
+                        if (startedAt > 0L) {
+                            Logger.d(TAG, "Time-to-first-sound: ${System.currentTimeMillis() - startedAt}ms (extract + proxy + VLC buffering)")
+                            playbackStartRequestedMs = 0L
+                        }
                         if (internalState != InternalState.PLAYING) {
                             transitionToState(InternalState.PLAYING)
                             notifyEqualizerIntent(true)
@@ -1936,6 +1956,59 @@ class VlcPlayerAdapter(
         )
     }
 
+    private suspend fun extractPlayableUrlWithPreflight(
+        mediaItem: GenericMediaItem,
+        forceAudioOnly: Boolean = false,
+    ): PlayableSource? {
+        // Optimistically return the source without a blocking 403 preflight.
+        // The preflight added a full network round-trip before VLC could even
+        // start — pure startup latency for the common case where the audio URL
+        // is reachable. If the URL is actually forbidden, the player error path
+        // (markAudioFallbackToMuxed + consumeRetry around line 1224) already
+        // re-extracts with the muxed fallback, so correctness is preserved while
+        // the happy path starts a round-trip sooner.
+        return extractPlayableUrl(mediaItem, forceAudioOnly)
+    }
+
+    private suspend fun preflightAudioSource(
+        mediaItem: GenericMediaItem,
+        source: PlayableSource,
+        forceAudioOnly: Boolean,
+    ): PlayableSource? {
+        val videoId = mediaItem.mediaId
+        if (!source.shouldPreflightDirectAudio() || fallbackPolicy.shouldUseMuxedAudioFallback(videoId)) {
+            return source
+        }
+
+        val cookieHeader = dataStoreManager.cookie.firstOrNull()?.takeIf { it.isNotBlank() }
+        val preflightResult =
+            VlcGoogleVideoRangeProxy.preflight(
+                source.url,
+                cookieHeader = cookieHeader,
+            )
+        if (preflightResult != VlcGoogleVideoRangeProxy.PreflightResult.FORBIDDEN) {
+            return source
+        }
+
+        Logger.w(TAG, "Audio URL preflight denied for $videoId; using muxed audio stream before VLC starts")
+        fallbackPolicy.markAudioFallbackToMuxed(videoId)
+        streamRepository.invalidateFormat(videoId)
+        streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$videoId")
+        return extractPlayableUrl(
+            mediaItem,
+            forceAudioOnly = fallbackPolicy.shouldForceAudioOnly(
+                videoId,
+                requestedForceAudioOnly = forceAudioOnly,
+            ),
+        )
+    }
+
+    private fun PlayableSource.shouldPreflightDirectAudio(): Boolean =
+        !isVideo &&
+            audioSlaveUrl == null &&
+            url.isGoogleVideoUrl() &&
+            url.contains("/videoplayback")
+
     // ========== URL Extraction ==========
 
     /**
@@ -1950,6 +2023,7 @@ class VlcPlayerAdapter(
         Logger.w(TAG, "Extracting playable URL for ${mediaItem.mediaId}")
         val videoId = mediaItem.mediaId
         val shouldForceAudioOnly = fallbackPolicy.shouldForceAudioOnly(videoId, forceAudioOnly)
+        val shouldUseMuxedAudioFallback = fallbackPolicy.shouldUseMuxedAudioFallback(videoId)
         val watchVideoInsteadOfPlayingAudio =
             dataStoreManager.watchVideoInsteadOfPlayingAudio.first() == DataStoreManager.TRUE
         val playYouTubeFallbackVideo =
@@ -1971,6 +2045,7 @@ class VlcPlayerAdapter(
                 "playYouTubeFallbackVideo=$playYouTubeFallbackVideo " +
                 "forceAudioOnly=$forceAudioOnly " +
                 "shouldForceAudioOnly=$shouldForceAudioOnly " +
+                "shouldUseMuxedAudioFallback=$shouldUseMuxedAudioFallback " +
                 "shouldFindVideo=$shouldFindVideo " +
                 "shouldFindFallbackVideo=$shouldFindFallbackVideo",
         )
@@ -1996,7 +2071,8 @@ class VlcPlayerAdapter(
                 cachedFormat.takeIf {
                     it.isUsableCachedFormatForPlayback(
                         isVideoContent = mediaItem.isVideo() || mediaItem.isYouTubeFallbackVideo(),
-                    )
+                    ) &&
+                        (!shouldUseMuxedAudioFallback || shouldFindVideo || it.itag in muxedFallbackItags)
             }
             if (format == null) {
                 Logger.w(TAG, "Cached format not reusable for $videoId itag=${cachedFormat.itag} expiredAt=${cachedFormat.expiredTime}; refreshing stream URL")
@@ -2054,6 +2130,7 @@ class VlcPlayerAdapter(
                         videoId,
                         isDownloading = false,
                         isVideo = false,
+                        muxed = shouldUseMuxedAudioFallback,
                     ).lastOrNull()
             if (audioUrl != null) {
                 Logger.d(TAG, "Stream Audio $audioUrl")

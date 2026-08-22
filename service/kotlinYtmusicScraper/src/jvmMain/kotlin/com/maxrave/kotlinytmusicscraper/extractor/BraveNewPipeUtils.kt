@@ -69,6 +69,7 @@ internal fun List<Pair<Int, String>>.hasReachableRequiredItags(isReachable: (Str
 }
 
 internal fun List<Pair<Int, String>>.withoutUnreachableRequiredStreams(isReachable: (String) -> Boolean): List<Pair<Int, String>> {
+    prewarmRequiredReachability(isReachable)
     val reachabilityByUrl = mutableMapOf<String, Boolean>()
     return filter { (itag, url) ->
         if (!itag.needsRequiredHealthCheck()) {
@@ -79,6 +80,27 @@ internal fun List<Pair<Int, String>>.withoutUnreachableRequiredStreams(isReachab
                     isReachable(url)
                 }
         }
+    }
+}
+
+/**
+ * Run the reachability check for every required-itag URL concurrently so the
+ * serial filters below read already-computed results instead of paying a fresh
+ * 5s HEAD timeout per URL. [isReachable] is expected to memoize (see the shared
+ * cache in Extractor.newPipePlayer), so a URL is probed at most once across the
+ * PipePipe / BravePipe / selected-stream passes.
+ */
+private fun List<Pair<Int, String>>.prewarmRequiredReachability(isReachable: (String) -> Boolean) {
+    val urls =
+        asSequence()
+            .filter { (itag, url) -> itag.needsRequiredHealthCheck() && url.isNotBlank() }
+            .map { (_, url) -> url }
+            .distinct()
+            .toList()
+    if (urls.size <= 1) {
+        urls.forEach { isReachable(it) }
+    } else {
+        urls.parallelStream().forEach { isReachable(it) }
     }
 }
 
